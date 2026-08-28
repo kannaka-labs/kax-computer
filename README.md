@@ -94,6 +94,22 @@ job_in{id,signer,bytes} → wake → machine_start → job_out{id,tokens}
 
 `runtime_s` and `tokens` are the two numbers KAX credits price.
 
+## Credit wallets (v0.5)
+
+Integer minor units at the KAX peg (1 credit = 1,000,000 minor). Balances in
+`manager/wallets.json`; every credit/debit is a **hash-chained** ledger event
+(`chain = sha256(prev + canonical(row))`, verify with
+`scripts/verify_chain.py`). Pricing in `manager/pricing.json`
+(defaults: 0.5 credits/machine-hour runtime, 0.02 credits/1K tokens).
+
+The economy is fail-safe and follows the electricity model:
+- no wallet / zero balance -> wake rejected `insufficient_balance`
+- debits land on `job_out` (tokens) and `machine_hibernate` (runtime)
+- balance <= 0 -> container stopped (`machine_suspended`); **disk survives**
+- top-up = signed `credit_grant` envelope (`kax_send.py <id> --grant N`);
+  debt carries through grants; machine wakes again once positive
+
+
 ## Quick ops
 
 ```bash
@@ -111,11 +127,12 @@ tail -f /srv/kax/ledger.jsonl
 
 Prototype lives on `skywave` (see `docs/DEPLOY.md`). Design source: the
 "Design Agent Computers" exploration — v0.1 slice, v0.2 signed wakes, v0.3
-virtual keys/budgets, v0.4 roster, shipped 2026-08-28.
+virtual keys/budgets, v0.4 roster, v0.5 credit wallets, shipped 2026-08-28.
 
 ## Roadmap
 
-- v0.5: ledger → KAX credit debits (hash-chained ledger peg), machine
-  suspend on zero balance (electricity model: disk survives)
+- v0.6: kannaka-memory per machine (local HRM store in /home/kax/memory —
+  no swarm creds inside tenant containers)
+- bridge/reconcile the local wallet chain to the production KAX credit ledger
 - Komodo Deployment dogfood for machine create; snapshots/restore
 - Firecracker isolation for untrusted tenants; GPU pool via qBraid experiments

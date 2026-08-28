@@ -1,4 +1,4 @@
-"""KAX Machine Manager v0.4 — roster of machines, signed wakes, usage ledger.
+"""KAX Machine Manager v0.5 — roster, signed wakes, usage ledger, credit wallets.
 
 One manager process supervises every machine in roster.json:
 - subscribes KAX.machine.*.inbox (one wildcard subscription)
@@ -29,10 +29,17 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 BASE = os.environ.get("KAX_BASE", "/srv/kax")
 ROSTER_PATH = f"{BASE}/manager/roster.json"
 TRUSTED_KEYS_PATH = f"{BASE}/manager/trusted_keys.json"
+WALLETS_PATH = f"{BASE}/manager/wallets.json"
+PRICING_PATH = f"{BASE}/manager/pricing.json"
 LEDGER = f"{BASE}/ledger.jsonl"
 NATS_URL = os.environ.get("KANNAKA_NATS_URL", "nats://swarm.ninja-portal.com:4222")
 MAX_SKEW_S = 60
 DEDUPE_WINDOW_S = 600
+MINOR = 1_000_000  # KAX peg: 1 credit = 1,000,000 minor units
+
+PRICING = {"runtime_credits_per_hour": 0.5, "credits_per_1k_tokens": 0.02}
+if os.path.exists(PRICING_PATH):
+    PRICING.update(json.load(open(PRICING_PATH)))
 
 TRUSTED = {
     name: Ed25519PublicKey.from_public_bytes(bytes.fromhex(hexkey))
@@ -80,6 +87,61 @@ def ledger(event, machine=None, **kw):
     row.update(kw)
     with open(LEDGER, "a") as f:
         f.write(json.dumps(row) + "\n")
+
+
+class Wallets:
+    """Per-machine credit balances (integer minor units, 1 credit = 1e6).
+
+    Every wallet mutation appends a hash-chained event to the ledger:
+    chain = sha256(prev_chain + canonical(row-without-chain)). Tamper-evident,
+    reconcilable against the KAX credit ledger later. No wallet == no wake.
+    """
+
+    def __init__(self):
+        if os.path.exists(WALLETS_PATH):
+            d = json.load(open(WALLETS_PATH))
+        else:
+            d = {"machines": {}, "chain": "0" * 64}
+        self.machines = d["machines"]
+        self.chain = d["chain"]
+        self.warned_low = set()
+
+    def _save(self):
+        tmp = WALLETS_PATH + ".tmp"
+        json.dump({"machines": self.machines, "chain": self.chain}, open(tmp, "w"), indent=1)
+        os.replace(tmp, WALLETS_PATH)
+
+    def balance(self, mid):
+        return self.machines.get(mid, 0)
+
+    def apply(self, mid, delta_minor, reason, **kw):
+        import hashlib
+        bal = self.machines.get(mid, 0) + delta_minor
+        self.machines[mid] = bal
+        row = {"ts": round(time.time(), 3), "machine": mid,
+               "event": "credit" if delta_minor >= 0 else "debit",
+               "reason": reason, "minor": delta_minor, "balance_minor": bal}
+        row.update(kw)
+        base = json.dumps(row, sort_keys=True, separators=(",", ":"))
+        self.chain = hashlib.sha256((self.chain + base).encode()).hexdigest()
+        row["chain"] = self.chain
+        with open(LEDGER, "a") as f:
+            f.write(json.dumps(row) + "\n")
+        self._save()
+        if 0 < bal < MINOR and mid not in self.warned_low:
+            self.warned_low.add(mid)
+            ledger("low_balance", machine=mid, balance_minor=bal)
+        elif bal >= MINOR:
+            self.warned_low.discard(mid)
+        return bal
+
+
+def debit_for_tokens(tokens):
+    return -round(tokens / 1000 * PRICING["credits_per_1k_tokens"] * MINOR)
+
+
+def debit_for_runtime(runtime_s):
+    return -round(runtime_s / 3600 * PRICING["runtime_credits_per_hour"] * MINOR)
 
 
 def verify(raw, subject_mid, roster):
@@ -136,13 +198,14 @@ def wake(mid):
 async def main():
     user, pw = os.environ["NATS_USER"], os.environ["NATS_PASSWORD"]
     roster = Roster()
+    wallets = Wallets()
 
     async def err_cb(e):
         print("[manager] nats error:", e, flush=True)
 
     nc = await nats.connect(NATS_URL, user=user, password=pw, error_cb=err_cb,
                             max_reconnect_attempts=-1)
-    print(f"[manager] v0.4 connected; {len(TRUSTED)} signer(s); "
+    print(f"[manager] v0.5 connected; {len(TRUSTED)} signer(s); "
           f"{len(roster.machines)} machine(s): {sorted(roster.machines)}", flush=True)
 
     async def on_msg(msg):
@@ -157,6 +220,21 @@ async def main():
             return
         mid = env["machine"]
         jid = str(env["id"])
+        if env.get("type") == "credit_grant":
+            credits = env.get("credits")
+            if not isinstance(credits, (int, float)) or credits <= 0:
+                ledger("job_rejected", machine=mid, reason="bad_grant_amount")
+                return
+            bal = wallets.apply(mid, round(credits * MINOR), "grant",
+                                signer=env["signer"], grant_id=jid)
+            print(f"[manager] GRANT {credits} credits -> {mid} "
+                  f"(balance {bal / MINOR:.4f})", flush=True)
+            return
+        if wallets.balance(mid) <= 0:
+            ledger("job_rejected", machine=mid, reason="insufficient_balance",
+                   balance_minor=wallets.balance(mid))
+            print(f"[manager] REJECTED ({mid}): insufficient_balance", flush=True)
+            return
         job = {"id": jid, "prompt": env.get("prompt", ""), "signer": env["signer"],
                "received": time.time()}
         inbox = os.path.join(home_of(mid), "inbox")
@@ -168,7 +246,7 @@ async def main():
         wake(mid)
 
     await nc.subscribe("KAX.machine.*.inbox", cb=on_msg)
-    ledger("manager_start", version="0.4", machines=sorted(roster.machines))
+    ledger("manager_start", version="0.5", machines=sorted(roster.machines))
 
     while True:
         roster.reload()
@@ -182,8 +260,17 @@ async def main():
                     await nc.flush()
                     os.replace(path, os.path.join(sent_dir, os.path.basename(path)))
                     d = json.loads(payload)
-                    ledger("job_out", machine=mid, id=d.get("id"),
-                           tokens=(d.get("usage") or {}).get("total_tokens"))
+                    tokens = (d.get("usage") or {}).get("total_tokens") or 0
+                    ledger("job_out", machine=mid, id=d.get("id"), tokens=tokens)
+                    if tokens:
+                        bal = wallets.apply(mid, debit_for_tokens(tokens), "tokens",
+                                            job_id=d.get("id"), tokens=tokens)
+                        if bal <= 0 and container_running(mid):
+                            subprocess.run(["docker", "stop", container_of(mid)],
+                                           capture_output=True)
+                            ledger("machine_suspended", machine=mid, balance_minor=bal)
+                            print(f"[manager] {mid} SUSPENDED (balance "
+                                  f"{bal / MINOR:.4f})", flush=True)
                     print(f"[manager] {mid}: published result {d.get('id')}", flush=True)
                 except Exception as e:
                     print(f"[manager] {mid}: outbox pump failed for {path}: {e}", flush=True)
@@ -194,6 +281,7 @@ async def main():
             elif st["was_running"] and not running:
                 secs = round(time.time() - (st["run_started"] or time.time()), 1)
                 ledger("machine_hibernate", machine=mid, runtime_s=secs)
+                wallets.apply(mid, debit_for_runtime(secs), "runtime", runtime_s=secs)
                 print(f"[manager] {mid} hibernated after {secs}s", flush=True)
             st["was_running"] = running
         await asyncio.sleep(2)
