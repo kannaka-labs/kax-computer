@@ -127,12 +127,25 @@ tail -f /srv/kax/ledger.jsonl
 
 Prototype lives on `skywave` (see `docs/DEPLOY.md`). Design source: the
 "Design Agent Computers" exploration — v0.1 slice, v0.2 signed wakes, v0.3
-virtual keys/budgets, v0.4 roster, v0.5 credit wallets, shipped 2026-08-28.
+virtual keys/budgets, v0.4 roster, v0.5 credit wallets, v0.6 holographic memory + tenant network isolation, shipped 2026-08-28.
+
+## Holographic memory (v0.6)
+
+Machines run image `kax-machine:0.6` (python-slim + the musl-static kannaka
+binary) on the **internal-only** docker network `kax-tenants`: tenants can
+reach the gateway and NOTHING else — no internet, no NATS. The runtime recalls
+from and remembers into a per-machine kannaka HRM store at `/home/kax/memory`
+(`KANNAKA_DATA_DIR`), so memory survives hibernation; proven by storing a fact,
+force-stopping the container, and recalling it on a cold wake. Facet
+decomposition is on (`KANNAKA_FACET_DECOMPOSE=1`). Tenant kannaka config sets
+`[swarm] enabled=false` AND `KANNAKA_NATS_URL` points at a dead port AND the
+network has no route — because `kannaka remember` publishes to the swarm
+best-effort regardless of config (upstream issue; three layers beat one).
+Kannaka is optional at runtime: no binary, machine still thinks.
 
 ## Roadmap
 
-- v0.6: kannaka-memory per machine (local HRM store in /home/kax/memory —
-  no swarm creds inside tenant containers)
 - bridge/reconcile the local wallet chain to the production KAX credit ledger
+- Nostr membrane: owner npub -> machine wake bridge (tenant-facing rail)
 - Komodo Deployment dogfood for machine create; snapshots/restore
 - Firecracker isolation for untrusted tenants; GPU pool via qBraid experiments

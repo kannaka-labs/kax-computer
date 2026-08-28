@@ -19,7 +19,18 @@ BASE = os.environ.get("KAX_BASE", "/srv/kax")
 GATEWAY_ADMIN = os.environ.get("KAX_GATEWAY_ADMIN", "http://127.0.0.1:4000")
 ROSTER_PATH = f"{BASE}/manager/roster.json"
 RUNTIME = f"{BASE}/runtime/runtime.py"
-IMAGE = os.environ.get("KAX_MACHINE_IMAGE", "python:3.12-slim")
+IMAGE = os.environ.get("KAX_MACHINE_IMAGE", "kax-machine:0.6")
+NETWORK = os.environ.get("KAX_TENANT_NETWORK", "kax-tenants")  # --internal: no egress
+
+KANNAKA_CONFIG = """# tenant kannaka config — LOCAL memory only, never the swarm
+[agent]
+id = "{mid}"
+display_name = "{mid}"
+kind = "agent"
+
+[swarm]
+enabled = false
+"""
 
 
 def master_key():
@@ -61,18 +72,24 @@ def main():
     if r.returncode == 0:
         sys.exit(f"container {container} already exists")
 
-    for d in ("inbox/processed", "outbox/sent", "workspace", "memory"):
+    for d in ("inbox/processed", "outbox/sent", "workspace", "memory", ".kannaka"):
         os.makedirs(os.path.join(home, d), exist_ok=True)
+    with open(os.path.join(home, ".kannaka", "config.toml"), "w") as f:
+        f.write(KANNAKA_CONFIG.format(mid=mid))
 
     vkey = mint_key(mid, a.budget, a.rpm, a.tpm, a.model)
 
     u = pwd.getpwuid(os.getuid())
     cmd = ["docker", "create", "--name", container,
-           "--network", "kax-net", "--user", f"{u.pw_uid}:{u.pw_gid}",
+           "--network", NETWORK, "--user", f"{u.pw_uid}:{u.pw_gid}",
            "--cpus", a.cpus, "--memory", a.memory, "--pids-limit", "256",
            "-v", f"{home}:/home/kax",
            "-v", f"{RUNTIME}:/runtime.py:ro",
+           "-e", "HOME=/home/kax",
            "-e", "KAX_HOME=/home/kax",
+           "-e", "KANNAKA_DATA_DIR=/home/kax/memory",
+           "-e", "KANNAKA_NATS_URL=nats://127.0.0.1:1",  # belt; network is suspenders
+           "-e", "KANNAKA_FACET_DECOMPOSE=1",
            "-e", "KAX_GATEWAY=http://kax-gateway:4000/v1",
            "-e", f"KAX_API_KEY={vkey}",
            "-e", f"KAX_MODEL={a.model}",
