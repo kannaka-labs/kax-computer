@@ -1,0 +1,3 @@
+{
+  "operator-nick": "<ed25519 public key, 32-byte hex; generate with operator/kax_keygen.py>"
+}

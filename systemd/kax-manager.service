@@ -1,0 +1,14 @@
+[Unit]
+Description=KAX Machine Manager
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+User=nick
+EnvironmentFile=/home/nick/.kannaka-nats.env
+ExecStart=/home/nick/kax-venv/bin/python /srv/kax/manager/manager.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,7 @@
+# secrets — never commit
+*.env
+!*.env.example
+*key*.txt
+trusted_keys.json
+*.key
+__pycache__/
