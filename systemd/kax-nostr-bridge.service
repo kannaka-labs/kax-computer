@@ -1,0 +1,15 @@
+[Unit]
+Description=KAX Nostr Bridge (owner DM -> machine wake)
+After=network-online.target kax-manager.service
+Wants=network-online.target
+
+[Service]
+User=nick
+WorkingDirectory=/srv/kax
+EnvironmentFile=/home/nick/.kannaka-nats.env
+ExecStart=/home/nick/kax-venv/bin/python /srv/kax/bridge/bridge.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

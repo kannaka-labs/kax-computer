@@ -127,7 +127,7 @@ tail -f /srv/kax/ledger.jsonl
 
 Prototype lives on `skywave` (see `docs/DEPLOY.md`). Design source: the
 "Design Agent Computers" exploration — v0.1 slice, v0.2 signed wakes, v0.3
-virtual keys/budgets, v0.4 roster, v0.5 credit wallets, v0.6 holographic memory + tenant network isolation, shipped 2026-08-28.
+virtual keys/budgets, v0.4 roster, v0.5 credit wallets, v0.6 holographic memory, v0.7 Nostr owner bridge, shipped 2026-08-28.
 
 ## Holographic memory (v0.6)
 
@@ -143,9 +143,38 @@ network has no route — because `kannaka remember` publishes to the swarm
 best-effort regardless of config (upstream issue; three layers beat one).
 Kannaka is optional at runtime: no binary, machine still thinks.
 
+## Nostr bridge (v0.7) — owner-facing rail
+
+An owner talks to their machine from any Nostr client. Each machine gets its own
+Nostr identity (key held **host-side**, never in the tenant container). The
+bridge (`bridge/bridge.py`, systemd `kax-nostr-bridge`) watches public relays
+(damus/nos.lol/primal) for NIP-04 DMs to bound machine pubkeys:
+
+```
+owner npub --NIP-04 DM--> machine nostr pubkey   (public relays)
+   bridge: verify event sig -> sender is the bound owner -> fresh created_at
+           -> event-id dedupe -> sign KAX wake envelope (Ed25519 "bridge-nostr")
+   --> KAX.machine.<id>.inbox --> machine wakes, thinks, replies on .outbox
+   bridge --NIP-04 DM--> owner   (reply back)
+```
+
+The bridge is a second trusted signer in the manager's `trusted_keys.json` —
+the multi-signer design from v0.2 earning its keep. Bind an owner with
+`bridge/bind_owner.py --machine <id> --owner-pub <hex>` (mints the machine's
+Nostr key, prints the pubkey to DM); the running bridge re-subscribes on the
+binding's mtime. Replay/staleness: relay cursor is wall-clock `since` (never an
+event's `created_at`), every event id is deduped, and outbound DMs are throttled
+(nos.lol rejects bursts). Proven end to end on live relays: owner DM -> wake ->
+reply DM (~7-10s); a fact stored via DM survived hibernation and recalled on a
+cold wake; a non-owner DM was rejected without waking the machine.
+
+Note: the agent brain is **Sonnet** (`agent-brain` -> claude-sonnet-4-5). Haiku
+kept over-correcting into denying its own (real) deployment; the honest framing
+is the design's own boundary — Claude is the pluggable intelligence, the machine
+is the real thing it powers.
+
 ## Roadmap
 
 - bridge/reconcile the local wallet chain to the production KAX credit ledger
-- Nostr membrane: owner npub -> machine wake bridge (tenant-facing rail)
 - Komodo Deployment dogfood for machine create; snapshots/restore
 - Firecracker isolation for untrusted tenants; GPU pool via qBraid experiments
