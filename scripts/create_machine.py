@@ -70,7 +70,11 @@ def provision(
     Returns the virtual key. Raises on any failure; safe to call from the
     manager (machine_create envelopes) or the CLI below."""
     import re as _re
-    if not _re.fullmatch(r"[a-z][a-z0-9-]{2,23}", mid):
+    # 3-24 chars, no trailing hyphen: the id can end up in a hostname and
+    # "loom-" is not a valid RFC-1123 label. Must stay in step with
+    # MACHINE_ID_RE in Agent-Kax computeProvision.ts, which gates the same ids
+    # one hop upstream.
+    if not _re.fullmatch(r"[a-z][a-z0-9-]{1,22}[a-z0-9]", mid):
         raise ValueError(f"invalid machine id: {mid!r}")
     container = f"kax-machine-{mid}"
     home = f"{BASE}/machines/{mid}/home"
