@@ -55,6 +55,68 @@ def mint_key(mid, budget, rpm, tpm, model):
         return json.load(r)["key"]
 
 
+def provision(
+    mid,
+    budget=1.0,
+    rpm=30,
+    tpm=20000,
+    model="agent-brain",
+    idle=120,
+    cpus="1",
+    memory="1g",
+):
+    """Create one machine: mint its budgeted virtual key, build the container
+    on the tenant network, write its kannaka config, and add it to the roster.
+    Returns the virtual key. Raises on any failure; safe to call from the
+    manager (machine_create envelopes) or the CLI below."""
+    import re as _re
+    if not _re.fullmatch(r"[a-z][a-z0-9-]{2,23}", mid):
+        raise ValueError(f"invalid machine id: {mid!r}")
+    container = f"kax-machine-{mid}"
+    home = f"{BASE}/machines/{mid}/home"
+
+    r = subprocess.run(["docker", "inspect", container], capture_output=True)
+    if r.returncode == 0:
+        raise RuntimeError(f"container {container} already exists")
+
+    for d in ("inbox/processed", "outbox/sent", "workspace", "memory", ".kannaka"):
+        os.makedirs(os.path.join(home, d), exist_ok=True)
+    with open(os.path.join(home, ".kannaka", "config.toml"), "w") as f:
+        f.write(KANNAKA_CONFIG.format(mid=mid))
+
+    vkey = mint_key(mid, budget, rpm, tpm, model)
+
+    u = pwd.getpwuid(os.getuid())
+    cmd = ["docker", "create", "--name", container,
+           "--runtime", SANDBOX_RUNTIME,
+           # gVisor netstack has no Docker embedded-DNS support; the gateway
+           # is pinned on the tenant network and injected via /etc/hosts
+           "--add-host", f"kax-gateway:{GATEWAY_TENANT_IP}",
+           "--network", NETWORK, "--user", f"{u.pw_uid}:{u.pw_gid}",
+           "--cpus", str(cpus), "--memory", str(memory), "--pids-limit", "256",
+           "-v", f"{home}:/home/kax",
+           "-v", f"{RUNTIME}:/runtime.py:ro",
+           "-e", "HOME=/home/kax",
+           "-e", "KAX_HOME=/home/kax",
+           "-e", "KANNAKA_DATA_DIR=/home/kax/memory",
+           "-e", "KANNAKA_NATS_URL=nats://127.0.0.1:1",  # belt; network is suspenders
+           "-e", "KANNAKA_FACET_DECOMPOSE=1",
+           "-e", "KAX_GATEWAY=http://kax-gateway:4000/v1",
+           "-e", f"KAX_API_KEY={vkey}",
+           "-e", f"KAX_MODEL={model}",
+           "-e", f"KAX_AGENT_ID={mid}",
+           "-e", f"KAX_IDLE_SECS={idle}",
+           IMAGE, "python", "/runtime.py"]
+    subprocess.run(cmd, check=True, capture_output=True)
+
+    roster = json.load(open(ROSTER_PATH)) if os.path.exists(ROSTER_PATH) else {}
+    roster[mid] = {}
+    tmp = ROSTER_PATH + ".tmp"
+    json.dump(roster, open(tmp, "w"), indent=1)
+    os.replace(tmp, ROSTER_PATH)
+    return vkey
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--id", required=True, help="machine/agent id, e.g. agent002")
@@ -66,55 +128,15 @@ def main():
     p.add_argument("--cpus", default="1")
     p.add_argument("--memory", default="1g")
     a = p.parse_args()
-    mid = a.id
-    container = f"kax-machine-{mid}"
-    home = f"{BASE}/machines/{mid}/home"
-
-    r = subprocess.run(["docker", "inspect", container], capture_output=True)
-    if r.returncode == 0:
-        sys.exit(f"container {container} already exists")
-
-    for d in ("inbox/processed", "outbox/sent", "workspace", "memory", ".kannaka"):
-        os.makedirs(os.path.join(home, d), exist_ok=True)
-    with open(os.path.join(home, ".kannaka", "config.toml"), "w") as f:
-        f.write(KANNAKA_CONFIG.format(mid=mid))
-
-    vkey = mint_key(mid, a.budget, a.rpm, a.tpm, a.model)
-
-    u = pwd.getpwuid(os.getuid())
-    cmd = ["docker", "create", "--name", container,
-           "--runtime", SANDBOX_RUNTIME,
-           # gVisor netstack has no Docker embedded-DNS support; the gateway
-           # is pinned on the tenant network and injected via /etc/hosts
-           "--add-host", f"kax-gateway:{GATEWAY_TENANT_IP}",
-           "--network", NETWORK, "--user", f"{u.pw_uid}:{u.pw_gid}",
-           "--cpus", a.cpus, "--memory", a.memory, "--pids-limit", "256",
-           "-v", f"{home}:/home/kax",
-           "-v", f"{RUNTIME}:/runtime.py:ro",
-           "-e", "HOME=/home/kax",
-           "-e", "KAX_HOME=/home/kax",
-           "-e", "KANNAKA_DATA_DIR=/home/kax/memory",
-           "-e", "KANNAKA_NATS_URL=nats://127.0.0.1:1",  # belt; network is suspenders
-           "-e", "KANNAKA_FACET_DECOMPOSE=1",
-           "-e", "KAX_GATEWAY=http://kax-gateway:4000/v1",
-           "-e", f"KAX_API_KEY={vkey}",
-           "-e", f"KAX_MODEL={a.model}",
-           "-e", f"KAX_AGENT_ID={mid}",
-           "-e", f"KAX_IDLE_SECS={a.idle}",
-           IMAGE, "python", "/runtime.py"]
-    subprocess.run(cmd, check=True, capture_output=True)
-
-    roster = json.load(open(ROSTER_PATH)) if os.path.exists(ROSTER_PATH) else {}
-    roster[mid] = {}
-    tmp = ROSTER_PATH + ".tmp"
-    json.dump(roster, open(tmp, "w"), indent=1)
-    os.replace(tmp, ROSTER_PATH)
-
-    print(f"machine {mid} created (hibernated)")
-    print(f"  container: {container}  runtime={SANDBOX_RUNTIME} cpus={a.cpus} mem={a.memory}")
-    print(f"  home:      {home}")
+    try:
+        vkey = provision(a.id, a.budget, a.rpm, a.tpm, a.model, a.idle, a.cpus, a.memory)
+    except (ValueError, RuntimeError) as e:
+        sys.exit(str(e))
+    print(f"machine {a.id} created (hibernated)")
+    print(f"  container: kax-machine-{a.id}  runtime={SANDBOX_RUNTIME} cpus={a.cpus} mem={a.memory}")
+    print(f"  home:      {BASE}/machines/{a.id}/home")
     print(f"  key:       {vkey[:14]}...  budget=${a.budget}/30d rpm={a.rpm} tpm={a.tpm} model={a.model}")
-    print(f"  wake:      publish signed envelope to KAX.machine.{mid}.inbox")
+    print(f"  wake:      publish signed envelope to KAX.machine.{a.id}.inbox")
 
 
 if __name__ == "__main__":

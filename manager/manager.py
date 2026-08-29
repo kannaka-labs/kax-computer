@@ -165,7 +165,10 @@ def verify(raw, subject_mid, roster):
     mid = env.get("machine")
     if mid != subject_mid:
         return None, "subject_machine_mismatch"
-    if mid not in roster.machines:
+    # machine_create is the ONE envelope allowed to name a machine that does
+    # not exist yet — that is its whole purpose. Everything else (jobs,
+    # grants) still requires a rostered machine.
+    if env.get("type") != "machine_create" and mid not in roster.machines:
         return None, "unknown_machine"
     ts = env.get("ts")
     if not isinstance(ts, (int, float)) or abs(time.time() - ts) > MAX_SKEW_S:
@@ -226,6 +229,34 @@ async def main():
             return
         mid = env["machine"]
         jid = str(env["id"])
+        if env.get("type") == "machine_create":
+            mid2 = env["machine"]
+            if mid2 in roster.machines:
+                ledger("job_rejected", machine=mid2, reason="machine_already_exists")
+                return
+            grant_minor = env.get("grant_minor")
+            if not isinstance(grant_minor, int) or grant_minor < 0 or grant_minor > 10 * MINOR:
+                ledger("job_rejected", machine=mid2, reason="bad_grant_minor")
+                return
+            try:
+                import sys as _sys
+                _sys.path.insert(0, f"{BASE}/manager")
+                from create_machine import provision
+                await asyncio.to_thread(provision, mid2)
+                ledger("machine_created", machine=mid2, signer=env["signer"], create_id=str(env["id"]))
+                if grant_minor > 0:
+                    wallets.apply(mid2, grant_minor, "grant",
+                                  signer=env["signer"], grant_id=str(env["id"]))
+                roster.reload()
+                print(f"[manager] CREATED {mid2} (signer {env['signer']}, "
+                      f"grant {grant_minor / MINOR:.2f} cr)", flush=True)
+            except (ValueError, RuntimeError) as e:
+                ledger("machine_create_failed", machine=mid2, reason=str(e)[:200])
+                print(f"[manager] machine_create failed for {mid2}: {e}", flush=True)
+            except Exception as e:
+                ledger("machine_create_failed", machine=mid2, reason=f"internal: {str(e)[:180]}")
+                print(f"[manager] machine_create ERROR for {mid2}: {e}", flush=True)
+            return
         if env.get("type") == "credit_grant":
             credits = env.get("credits")
             if not isinstance(credits, (int, float)) or credits <= 0:
