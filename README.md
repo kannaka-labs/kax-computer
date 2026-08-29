@@ -127,7 +127,7 @@ tail -f /srv/kax/ledger.jsonl
 
 Prototype lives on `skywave` (see `docs/DEPLOY.md`). Design source: the
 "Design Agent Computers" exploration — v0.1 slice, v0.2 signed wakes, v0.3
-virtual keys/budgets, v0.4 roster, v0.5 credit wallets, v0.6 holographic memory, v0.7 Nostr owner bridge, shipped 2026-08-28.
+virtual keys/budgets, v0.4 roster, v0.5 credit wallets, v0.6 holographic memory, v0.7 Nostr owner bridge, v0.8 gVisor sandboxing, shipped 2026-08-28.
 
 ## Holographic memory (v0.6)
 
@@ -173,8 +173,27 @@ kept over-correcting into denying its own (real) deployment; the honest framing
 is the design's own boundary — Claude is the pluggable intelligence, the machine
 is the real thing it powers.
 
+## Sandbox isolation (v0.8)
+
+Machines run under **gVisor** (`--runtime runsc`, upstream release binary at
+`/usr/local/bin/runsc` — the Debian-packaged runsc has a netns bug on this
+kernel/docker combo): every tenant syscall hits gVisor's user-space kernel
+(`uname -r` inside: `4.19.0-gvisor`), not the host kernel. Two gVisor-specific
+accommodations: its netstack does not implement Docker's embedded DNS
+(127.0.0.11), so the gateway is **pinned** at 172.19.0.250 on `kax-tenants`
+(re-pin with `docker network connect --ip` if the gateway container is ever
+recreated) and injected into machines via `--add-host kax-gateway:<ip>`.
+`KAX_MACHINE_RUNTIME=runc` opts a machine out.
+
+**Firecracker** remains the target for hard multi-tenancy but is blocked on
+this host: the Proxmox VM exposes no KVM (`QEMU Virtual CPU` model, no
+vmx/svm, no /dev/kvm). It needs the VM's CPU type set to `host` + nested virt
+on the Proxmox side; with that, Firecracker becomes a drop-in swap at the same
+create_machine seam.
+
 ## Roadmap
 
+- Firecracker microVMs once the host exposes KVM (ask for CPU=host)
 - bridge/reconcile the local wallet chain to the production KAX credit ledger
 - Komodo Deployment dogfood for machine create; snapshots/restore
 - Firecracker isolation for untrusted tenants; GPU pool via qBraid experiments

@@ -20,6 +20,8 @@ GATEWAY_ADMIN = os.environ.get("KAX_GATEWAY_ADMIN", "http://127.0.0.1:4000")
 ROSTER_PATH = f"{BASE}/manager/roster.json"
 RUNTIME = f"{BASE}/runtime/runtime.py"
 IMAGE = os.environ.get("KAX_MACHINE_IMAGE", "kax-machine:0.6")
+SANDBOX_RUNTIME = os.environ.get("KAX_MACHINE_RUNTIME", "runsc")  # gVisor; "runc" to opt out
+GATEWAY_TENANT_IP = os.environ.get("KAX_GATEWAY_TENANT_IP", "172.19.0.250")
 NETWORK = os.environ.get("KAX_TENANT_NETWORK", "kax-tenants")  # --internal: no egress
 
 KANNAKA_CONFIG = """# tenant kannaka config — LOCAL memory only, never the swarm
@@ -81,6 +83,10 @@ def main():
 
     u = pwd.getpwuid(os.getuid())
     cmd = ["docker", "create", "--name", container,
+           "--runtime", SANDBOX_RUNTIME,
+           # gVisor netstack has no Docker embedded-DNS support; the gateway
+           # is pinned on the tenant network and injected via /etc/hosts
+           "--add-host", f"kax-gateway:{GATEWAY_TENANT_IP}",
            "--network", NETWORK, "--user", f"{u.pw_uid}:{u.pw_gid}",
            "--cpus", a.cpus, "--memory", a.memory, "--pids-limit", "256",
            "-v", f"{home}:/home/kax",
@@ -105,7 +111,7 @@ def main():
     os.replace(tmp, ROSTER_PATH)
 
     print(f"machine {mid} created (hibernated)")
-    print(f"  container: {container}  cpus={a.cpus} mem={a.memory}")
+    print(f"  container: {container}  runtime={SANDBOX_RUNTIME} cpus={a.cpus} mem={a.memory}")
     print(f"  home:      {home}")
     print(f"  key:       {vkey[:14]}...  budget=${a.budget}/30d rpm={a.rpm} tpm={a.tpm} model={a.model}")
     print(f"  wake:      publish signed envelope to KAX.machine.{mid}.inbox")
