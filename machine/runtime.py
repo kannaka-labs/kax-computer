@@ -50,6 +50,12 @@ def recall_context(prompt):
 
 
 def remember(prompt, reply):
+    # Never write an empty turn. An empty reply memorized as
+    # "I was asked: X | I replied: " comes back through recall on the very
+    # next similar question and teaches the machine that saying nothing is
+    # what it does here — a self-poisoning loop observed live on 2026-08-29.
+    if not (reply or "").strip():
+        return
     kannaka_cli(["remember",
                  f"I was asked: {prompt[:300]} | I replied: {reply[:300]}",
                  "--importance", "0.6"])
@@ -84,7 +90,13 @@ def think(prompt):
         headers={"Authorization": "Bearer " + API_KEY, "Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=120) as r:
         d = json.load(r)
-    return d["choices"][0]["message"]["content"], d.get("usage", {})
+    choices = d.get("choices") or []
+    content = (choices[0].get("message") or {}).get("content") if choices else None
+    # A provider CAN answer with content: null (empty completion, filtered
+    # response, tool-only turn). That is not an exception — but it used to
+    # become one downstream, where `reply[:300]` hit None and the whole job
+    # died after the tokens had already been spent.
+    return (content or ""), d.get("usage", {})
 
 
 def main():
@@ -107,7 +119,20 @@ def main():
                 os.replace(path, os.path.join(PROCESSED, os.path.basename(path)))
                 print(f"[runtime] job {jid} done ({out['elapsed_s']}s)", flush=True)
             except Exception as e:
+                # Answer the failure. A job that dies silently leaves whoever
+                # sent it — an operator, or an owner waiting on a Nostr DM —
+                # holding an open request forever, which reads as a dead
+                # machine rather than a failed job.
                 print(f"[runtime] job {path} failed: {e}", flush=True)
+                try:
+                    jid = os.path.basename(path)[:-5]
+                    out = {"id": jid, "agent": AGENT, "reply": f"[machine error] {e}",
+                           "error": str(e), "usage": {}}
+                    tmp = os.path.join(OUTBOX, f".{jid}.tmp")
+                    json.dump(out, open(tmp, "w"))
+                    os.replace(tmp, os.path.join(OUTBOX, f"{jid}.json"))
+                except Exception as report_err:
+                    print(f"[runtime] could not report failure: {report_err}", flush=True)
                 os.replace(path, path + ".failed")
             deadline = time.time() + IDLE_SECS
         if time.time() > deadline:
