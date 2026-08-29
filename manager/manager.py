@@ -82,11 +82,16 @@ class Roster:
                 print(f"[manager] roster: dropped {mid}", flush=True)
 
 
+pending_events = []  # ledger rows awaiting NATS publish (drained by the main loop)
+
+
 def ledger(event, machine=None, **kw):
     row = {"ts": round(time.time(), 3), "machine": machine, "event": event}
     row.update(kw)
     with open(LEDGER, "a") as f:
         f.write(json.dumps(row) + "\n")
+    if machine:
+        pending_events.append(row)
 
 
 class Wallets:
@@ -127,6 +132,7 @@ class Wallets:
         row["chain"] = self.chain
         with open(LEDGER, "a") as f:
             f.write(json.dumps(row) + "\n")
+        pending_events.append(row)
         self._save()
         if 0 < bal < MINOR and mid not in self.warned_low:
             self.warned_low.add(mid)
@@ -246,7 +252,39 @@ async def main():
         wake(mid)
 
     await nc.subscribe("KAX.machine.*.inbox", cb=on_msg)
-    ledger("manager_start", version="0.5", machines=sorted(roster.machines))
+    ledger("manager_start", version="0.9", machines=sorted(roster.machines))
+
+    jobs_served = {}          # machine -> job_out count since manager start
+    last_snapshot = 0.0
+
+    async def publish_events():
+        """District feed: mirror ledger rows to KAX.machine.<id>.events."""
+        while pending_events:
+            row = pending_events.pop(0)
+            if row.get("event") == "job_out":
+                jobs_served[row["machine"]] = jobs_served.get(row["machine"], 0) + 1
+            try:
+                await nc.publish(f"KAX.machine.{row['machine']}.events",
+                                 json.dumps(row).encode())
+            except Exception as e:
+                print(f"[manager] event publish failed: {e}", flush=True)
+        await nc.flush()
+
+    async def publish_snapshot():
+        """Full fleet state on KAX.machines.status — lets a consumer that
+        joined late (or rebooted) render the district without replay."""
+        snap = {"ts": round(time.time(), 3), "host": "skywave", "machines": {}}
+        for m in roster.machines:
+            snap["machines"][m] = {
+                "running": container_running(m),
+                "balance_minor": wallets.balance(m),
+                "jobs_served": jobs_served.get(m, 0),
+            }
+        try:
+            await nc.publish("KAX.machines.status", json.dumps(snap).encode())
+            await nc.flush()
+        except Exception as e:
+            print(f"[manager] snapshot publish failed: {e}", flush=True)
 
     while True:
         roster.reload()
@@ -284,6 +322,10 @@ async def main():
                 wallets.apply(mid, debit_for_runtime(secs), "runtime", runtime_s=secs)
                 print(f"[manager] {mid} hibernated after {secs}s", flush=True)
             st["was_running"] = running
+        await publish_events()
+        if time.time() - last_snapshot > 60:
+            last_snapshot = time.time()
+            await publish_snapshot()
         await asyncio.sleep(2)
 
 
