@@ -191,9 +191,28 @@ vmx/svm, no /dev/kvm). It needs the VM's CPU type set to `host` + nested virt
 on the Proxmox side; with that, Firecracker becomes a drop-in swap at the same
 create_machine seam.
 
+## District feed + remote provisioning (v0.9-v0.10)
+
+The manager mirrors every ledger row to `KAX.machine.<id>.events` and a full
+fleet snapshot (running / balance_minor / jobs_served) to
+`KAX.machines.status` every 60s, so a late-joining consumer renders the
+Compute District without event replay. The Nostr bridge announces each
+machine's PUBLIC key on `KAX.machine.<id>.identity` (re-sent every 60s —
+plain subjects are not retained, so change-only announcements are invisible
+to anything that reconnected).
+
+`machine_create` is the one envelope type allowed to name a machine that does
+not exist yet: any trusted signer can provision remotely
+(`{v:1, type:"machine_create", machine, id, ts, grant_minor, signer, sig}`),
+which is how KAX City's Create Computer works — the KAX backend is trusted
+signer #3 (`kax-backend`) after the operator and the Nostr bridge. Numerics
+in signed envelopes are INTEGERS on purpose: the verifier re-serializes in
+Python and V8 prints `1` where Python prints `1.0`.
+
 ## Roadmap
 
 - Firecracker microVMs once the host exposes KVM (ask for CPU=host)
 - bridge/reconcile the local wallet chain to the production KAX credit ledger
+- Firecracker once the host exposes KVM (see Sandbox isolation)
 - Komodo Deployment dogfood for machine create; snapshots/restore
 - Firecracker isolation for untrusted tenants; GPU pool via qBraid experiments
