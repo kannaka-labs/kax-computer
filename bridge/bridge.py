@@ -198,7 +198,38 @@ async def main():
         await nc.flush()
         log(f"owner {owner_pub[:12]} -> {mid}: wake published (job {env['id'][:8]})")
 
+    async def announce_identities():
+        """Tell the constellation each machine's Nostr pubkey — the public
+        address an owner DMs. Re-announced on binding change, and unconditionally
+        every 60s so a Compute District consumer that reconnected still learns
+        the pubkey within a minute (these are plain subjects, not retained — a
+        late joiner would otherwise miss the change-only announcement). The
+        pubkey is public by construction; the private key never leaves this
+        host."""
+        last = {}
+        tick = 0
+        while True:
+            try:
+                bindings.reload()
+                force = tick % 5 == 0  # every ~5 min, re-send all regardless
+                sent = 0
+                for mid, pub in bindings.machine_pub.items():
+                    if force or last.get(mid) != pub:
+                        await nc.publish(
+                            f"KAX.machine.{mid}.identity",
+                            json.dumps({"machine": mid, "nostr_pubkey": pub}).encode())
+                        last[mid] = pub
+                        sent += 1
+                await nc.flush()
+                if sent:
+                    log(f"announced {sent} machine identit{'y' if sent == 1 else 'ies'}")
+            except Exception as e:
+                log(f"identity announce failed: {e!r}")
+            tick += 1
+            await asyncio.sleep(60)
+
     readers = [asyncio.create_task(relay_reader(u, bindings, on_dm)) for u in RELAYS]
+    readers.append(asyncio.create_task(announce_identities()))
     await asyncio.gather(*readers)
 
 
