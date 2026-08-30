@@ -26,6 +26,11 @@ import nats
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
+try:
+    from host_memory import HostMemoryAggregate
+except ImportError:  # run as a package (tests) vs flat on the host (systemd)
+    from manager.host_memory import HostMemoryAggregate
+
 BASE = os.environ.get("KAX_BASE", "/srv/kax")
 ROSTER_PATH = f"{BASE}/manager/roster.json"
 TRUSTED_KEYS_PATH = f"{BASE}/manager/trusted_keys.json"
@@ -208,6 +213,7 @@ async def main():
     user, pw = os.environ["NATS_USER"], os.environ["NATS_PASSWORD"]
     roster = Roster()
     wallets = Wallets()
+    host_memory = HostMemoryAggregate(base=BASE)
 
     async def err_cb(e):
         print("[manager] nats error:", e, flush=True)
@@ -305,12 +311,23 @@ async def main():
         """Full fleet state on KAX.machines.status — lets a consumer that
         joined late (or rebooted) render the district without replay."""
         snap = {"ts": round(time.time(), 3), "host": "skywave", "machines": {}}
+        running_by_mid = {}
         for m in roster.machines:
+            running_by_mid[m] = container_running(m)
             snap["machines"][m] = {
-                "running": container_running(m),
+                "running": running_by_mid[m],
                 "balance_minor": wallets.balance(m),
                 "jobs_served": jobs_served.get(m, 0),
             }
+        # The host's memory is the aggregate of its machines' (counts, never
+        # contents). Internally rate-limited; between refreshes it serves its
+        # cache, so this stays cheap on the 60s snapshot cadence. Off-loop:
+        # `kannaka status` spawns must not stall the NATS heartbeat.
+        try:
+            import asyncio as _aio
+            snap["host_memory"] = await _aio.to_thread(host_memory.refresh, running_by_mid)
+        except Exception as e:
+            print(f"[manager] host memory aggregate failed: {e}", flush=True)
         try:
             await nc.publish("KAX.machines.status", json.dumps(snap).encode())
             await nc.flush()
