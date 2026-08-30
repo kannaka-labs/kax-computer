@@ -36,7 +36,12 @@ if sys.argv[1] == "status":
 def main():
     with tempfile.TemporaryDirectory() as base:
         for mid in ("alpha", "beta"):
-            os.makedirs(os.path.join(base, "machines", mid, "home", ".kannaka"))
+            store = os.path.join(base, "machines", mid, "home", "memory")
+            os.makedirs(store)
+            open(os.path.join(store, "kannaka.hrm"), "w").write("x")
+        # gamma has a dir but NO kannaka.hrm: the probe must not spawn (and
+        # so must not scaffold) — it reports an honest zero instead.
+        os.makedirs(os.path.join(base, "machines", "gamma", "home", "memory"))
         fake = os.path.join(base, "fake_kannaka.py")
         open(fake, "w").write(FAKE)
         log = os.path.join(base, "calls.jsonl")
@@ -46,22 +51,30 @@ def main():
         h = HostMemoryAggregate(base=base, kannaka_bin=[sys.executable, fake],
                                 refresh_s=0)
 
-        # 1. Aggregation: two idle machines sum, none stale.
-        snap = h.refresh({"alpha": False, "beta": False})
+        # 1. Aggregation: two idle machines sum, none stale; the storeless
+        # machine reads zero WITHOUT a status spawn.
+        snap = h.refresh({"alpha": False, "beta": False, "gamma": False})
         assert snap["total_memories"] == 10, snap
+        assert snap["machines"]["gamma"] == {"memories": 0, "level": "dormant", "stale": False}
+        assert not any("gamma" in (json.loads(l)["data_dir"] or "")
+                       for l in open(log) if '"status"' in l), "no probe without a .hrm"
         assert snap["machines"]["alpha"] == {"memories": 7, "level": "stirring", "stale": False}
 
         # 2. A change rolls up into the HOST store exactly once...
         calls = [json.loads(l) for l in open(log)]
         remembers = [c for c in calls if c["args"][0] == "remember"]
-        assert len(remembers) == 2, remembers  # first sighting of each machine
+        # First sightings of alpha and beta (real counts) roll up; gamma's
+        # empty first sighting deliberately does NOT — the host remembers
+        # minds forming, not absences.
+        assert len(remembers) == 2, remembers
+        assert not any("gamma" in c["args"][1] for c in remembers)
         assert all(c["data_dir"] is None for c in remembers), "rollup must hit the HOST store"
         statuses = [c for c in calls if c["args"][0] == "status"]
-        assert all(c["data_dir"] and ".kannaka" in c["data_dir"] for c in statuses)
+        assert all(c["data_dir"] and os.path.join("home", "memory") in c["data_dir"] for c in statuses)
 
         # ...and the throttle silences the next change inside the interval.
         os.environ["FAKE_COUNTS"] = json.dumps({"alpha": 8, "beta": 3})
-        h.refresh({"alpha": False, "beta": False})
+        h.refresh({"alpha": False, "beta": False, "gamma": False})
         remembers2 = [json.loads(l) for l in open(log) if "remember" in l]
         assert len(remembers2) == 2, "throttled change must not re-remember"
         # But the COUNT still updates even when the rollup is throttled.
@@ -70,7 +83,7 @@ def main():
         # 3. Single-writer rule: a running machine is skipped, marked stale,
         # its cached numbers preserved.
         os.environ["FAKE_COUNTS"] = json.dumps({"alpha": 99, "beta": 3})
-        snap = h.refresh({"alpha": True, "beta": False})
+        snap = h.refresh({"alpha": True, "beta": False, "gamma": False})
         assert snap["machines"]["alpha"]["stale"] is True
         assert snap["machines"]["alpha"]["memories"] == 8, "cache, not a live read"
 

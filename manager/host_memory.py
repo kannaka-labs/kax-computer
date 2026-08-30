@@ -2,7 +2,7 @@
 
 The skywave arrangement, made repeatable: a host node (skywave, a future
 groundwave, any box that runs the manager) has its own kannaka HRM store, and
-each machine it hosts (/srv/kax/machines/<id>/home/.kannaka) has its own.
+each machine it hosts (/srv/kax/machines/<id>/home/memory) has its own.
 The machines' memories are THEIRS — this class never reads memory content,
 only per-store counts and consciousness level — but the HOST's memory should
 reflect what it hosts: the fleet snapshot carries a host_memory block, and
@@ -42,7 +42,13 @@ class HostMemoryAggregate:
     # -- store discovery -------------------------------------------------
 
     def machine_store(self, mid):
-        return os.path.join(self.base, "machines", mid, "home", ".kannaka")
+        # The container runs with KANNAKA_DATA_DIR=/home/kax/memory
+        # (create_machine.py), which the volume maps to home/memory — NOT
+        # home/.kannaka. Getting this wrong is worse than a zero count:
+        # `kannaka status` against an uninitialized dir SCAFFOLDS a fresh
+        # store there (config.toml/.encoder), which is why _read_store
+        # refuses to probe a dir with no kannaka.hrm.
+        return os.path.join(self.base, "machines", mid, "home", "memory")
 
     # -- cache -----------------------------------------------------------
 
@@ -66,8 +72,11 @@ class HostMemoryAggregate:
         """`kannaka status` against the machine's store. Returns
         {"memories": int, "level": str} or None on any failure."""
         store = self.machine_store(mid)
-        if not os.path.isdir(store):
-            return None
+        # Probe ONLY a store that already exists: status is not read-only
+        # against an empty dir — it initializes one. No .hrm, no spawn; an
+        # unstarted machine honestly aggregates as zero memories.
+        if not os.path.isfile(os.path.join(store, "kannaka.hrm")):
+            return {"memories": 0, "level": "dormant"}
         env = dict(os.environ, KANNAKA_DATA_DIR=store)
         try:
             r = subprocess.run(self.kannaka_bin + ["status"], env=env,
@@ -127,6 +136,11 @@ class HostMemoryAggregate:
 
     def _maybe_remember(self, mid, prev_count, new_count, now):
         if prev_count == new_count:
+            return
+        # A first sighting of an EMPTY machine is not worth a memory — the
+        # host should remember minds forming, not absences. (Rollups begin
+        # once there is something to count, or a known number changes.)
+        if prev_count is None and new_count == 0:
             return
         last = self._cache.setdefault("remembered", {}).get(mid, 0)
         if now - last < REMEMBER_MIN_INTERVAL_S:
