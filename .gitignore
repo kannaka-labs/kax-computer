@@ -2,6 +2,7 @@
 *.env
 !*.env.example
 *key*.txt
+backend_signer_pub.txt
 trusted_keys.json
 *.key
 __pycache__/
