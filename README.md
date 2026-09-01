@@ -85,7 +85,8 @@ Result (arrives on `KAX.machine.<id>.outbox`):
 ## Usage ledger
 
 Append-only JSONL at `/srv/kax/ledger.jsonl` — the authoritative usage record
-(Stripe/KAX credits reconcile against this, per the design):
+(the KAX credit ledger reconciles against this, per the design; usage is
+priced in KAX credits, which are internal accounting and never quoted in money):
 
 ```
 job_in{id,signer,bytes} → wake → machine_start → job_out{id,tokens}
@@ -96,8 +97,16 @@ job_in{id,signer,bytes} → wake → machine_start → job_out{id,tokens}
 
 ## Credit wallets (v0.5)
 
-Integer minor units at the KAX peg (1 credit = 1,000,000 minor). Balances in
-`manager/wallets.json`; every credit/debit is a **hash-chained** ledger event
+Integer minor units at the KAX accounting scale (1 credit = 1,000,000 minor).
+
+**Machine wallets are denominated in KAX credits and nothing else.** Credits
+are internal accounting, not redeemable for USDC or any outside money at any
+rate, and no published exchange rate exists for them. A wallet is funded only
+through KAX's single settlement rail (USDC on Base → the KAX credit ledger →
+a signed `credit_grant`); nothing in this repo converts credits back to money
+or prices them against it (Agent-Kax #504, Vincent 2026-08-28).
+
+Balances in `manager/wallets.json`; every credit/debit is a **hash-chained** ledger event
 (`chain = sha256(prev + canonical(row))`, verify with
 `scripts/verify_chain.py`). Pricing in `manager/pricing.json`
 (defaults: 0.5 credits/machine-hour runtime, 0.02 credits/1K tokens).

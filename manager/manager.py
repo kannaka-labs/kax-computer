@@ -40,7 +40,7 @@ LEDGER = f"{BASE}/ledger.jsonl"
 NATS_URL = os.environ.get("KANNAKA_NATS_URL", "nats://swarm.ninja-portal.com:4222")
 MAX_SKEW_S = 60
 DEDUPE_WINDOW_S = 600
-MINOR = 1_000_000  # KAX peg: 1 credit = 1,000,000 minor units
+MINOR = 1_000_000  # KAX accounting scale: 1 credit = 1,000,000 minor units
 
 PRICING = {"runtime_credits_per_hour": 0.5, "credits_per_1k_tokens": 0.02}
 if os.path.exists(PRICING_PATH):
@@ -101,6 +101,12 @@ def ledger(event, machine=None, **kw):
 
 class Wallets:
     """Per-machine credit balances (integer minor units, 1 credit = 1e6).
+
+    Denominated in KAX credits only. Credits are internal accounting, not
+    independently redeemable for USDC or any outside money at any rate; a
+    wallet is funded solely through KAX's single settlement rail (USDC on
+    Base -> KAX credit ledger -> signed credit_grant). Nothing here converts
+    credits to or from money (Agent-Kax #504, Vincent 2026-08-28).
 
     Every wallet mutation appends a hash-chained event to the ledger:
     chain = sha256(prev_chain + canonical(row-without-chain)). Tamper-evident,
