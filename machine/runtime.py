@@ -43,7 +43,19 @@ def recall_context(prompt):
         if line.startswith("["):
             try:
                 mems = json.loads(line)
-                return "\n".join(f"- {m['content']}" for m in mems if m.get("content"))
+                lines = []
+                for m in mems:
+                    c = (m.get("content") or "").strip()
+                    if not c:
+                        continue
+                    if is_kannaka_brain() and " | I replied:" in c:
+                        # Her own earlier reply must never sit in context as text: the
+                        # adapter copies it verbatim (fc-04 echoed one bad paragraph three
+                        # times). The HRM keeps the full exchange; the prompt gets only
+                        # what was asked, as a fact about the past.
+                        c = "Earlier " + c.split(" | I replied:")[0].replace("I was asked:", "I was asked about:")
+                    lines.append(f"- {c}")
+                return "\n".join(lines)
             except Exception:
                 return ""
     return ""
