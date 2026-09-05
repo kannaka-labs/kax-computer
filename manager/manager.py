@@ -1,13 +1,15 @@
-"""KAX Machine Manager v0.5 — roster, signed wakes, usage ledger, credit wallets.
+"""KAX Machine Manager v0.11 — roster, signed wakes, usage ledger, credit wallets.
 
 One manager process supervises every machine in roster.json:
 - subscribes KAX.machine.*.inbox (one wildcard subscription)
 - verifies Ed25519-signed job envelopes (see SECURITY in README)
-- wakes the target container, pumps its outbox back to NATS
+- wakes the target container or microVM, pumps its outbox back to NATS
 - meters lifecycle + jobs into the usage ledger (JSONL)
 
-Roster (/srv/kax/manager/roster.json): {"<machine-id>": {}} — container and
-home dir are by convention: kax-machine-<id>, /srv/kax/machines/<id>/home.
+Roster (/srv/kax/manager/roster.json): {"<machine-id>": {}} for a container
+(kax-machine-<id>, gVisor) or {"<id>": {"runtime": "firecracker", "slot": n,
+...}} for a Firecracker microVM (see fc_backend). Either way the home dir is
+/srv/kax/machines/<id>/home and the mailbox contract is inbox/ + outbox/.
 The file is re-read when its mtime changes, so `create_machine.py` onboarding
 needs no manager restart.
 
@@ -28,8 +30,10 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 try:
     from host_memory import HostMemoryAggregate
+    import fc_backend
 except ImportError:  # run as a package (tests) vs flat on the host (systemd)
     from manager.host_memory import HostMemoryAggregate
+    from manager import fc_backend
 
 BASE = os.environ.get("KAX_BASE", "/srv/kax")
 ROSTER_PATH = f"{BASE}/manager/roster.json"
@@ -61,6 +65,16 @@ def container_of(mid):
     return f"kax-machine-{mid}"
 
 
+# roster entry per machine ({} for containers; {"runtime": "firecracker",
+# "slot": n, ...} for microVMs) — the runtime dispatch key
+entries = {}
+fc = fc_backend.FirecrackerBackend(log=lambda m: print(f"[manager] {m}", flush=True))
+
+
+def is_firecracker(mid):
+    return fc_backend.is_firecracker(entries.get(mid))
+
+
 class Roster:
     def __init__(self):
         self.mtime = 0
@@ -77,13 +91,18 @@ class Roster:
         self.mtime = mtime
         data = json.load(open(ROSTER_PATH))
         for mid in data:
+            entries[mid] = data[mid] if isinstance(data[mid], dict) else {}
             if mid not in self.machines:
-                self.machines[mid] = {"was_running": container_running(mid), "run_started": None}
+                self.machines[mid] = {"was_running": is_running(mid), "run_started": None}
                 os.makedirs(os.path.join(home_of(mid), "outbox", "sent"), exist_ok=True)
-                print(f"[manager] roster: watching {mid}", flush=True)
+                kind = "microvm" if is_firecracker(mid) else "container"
+                print(f"[manager] roster: watching {mid} ({kind})", flush=True)
+                if is_firecracker(mid) and self.machines[mid]["was_running"]:
+                    fc.ensure_shim(mid)  # adopt a VM that outlived a manager restart
         for mid in list(self.machines):
             if mid not in data:
                 del self.machines[mid]
+                entries.pop(mid, None)
                 print(f"[manager] roster: dropped {mid}", flush=True)
 
 
@@ -208,11 +227,34 @@ def container_running(mid):
     return r.returncode == 0 and r.stdout.strip() == "true"
 
 
+def is_running(mid):
+    """Running == the sandbox process exists: a started container, or a live
+    firecracker process. Both hibernate by exiting."""
+    if is_firecracker(mid):
+        return fc.running(mid)
+    return container_running(mid)
+
+
 def wake(mid):
-    if not container_running(mid):
+    if is_running(mid):
+        if is_firecracker(mid):
+            fc.ensure_shim(mid)
+        return
+    if is_firecracker(mid):
+        fc.start(mid)
+        what = f"microvm {mid}"
+    else:
         subprocess.run(["docker", "start", container_of(mid)], capture_output=True)
-        ledger("wake", machine=mid)
-        print(f"[manager] woke {container_of(mid)}", flush=True)
+        what = container_of(mid)
+    ledger("wake", machine=mid)
+    print(f"[manager] woke {what}", flush=True)
+
+
+def suspend(mid):
+    if is_firecracker(mid):
+        fc.stop(mid)
+    else:
+        subprocess.run(["docker", "stop", container_of(mid)], capture_output=True)
 
 
 async def main():
@@ -295,7 +337,7 @@ async def main():
         wake(mid)
 
     await nc.subscribe("KAX.machine.*.inbox", cb=on_msg)
-    ledger("manager_start", version="0.9", machines=sorted(roster.machines))
+    ledger("manager_start", version="0.11", machines=sorted(roster.machines))
 
     jobs_served = {}          # machine -> job_out count since manager start
     last_snapshot = 0.0
@@ -319,7 +361,7 @@ async def main():
         snap = {"ts": round(time.time(), 3), "host": "skywave", "machines": {}}
         running_by_mid = {}
         for m in roster.machines:
-            running_by_mid[m] = container_running(m)
+            running_by_mid[m] = is_running(m)
             snap["machines"][m] = {
                 "running": running_by_mid[m],
                 "balance_minor": wallets.balance(m),
@@ -357,16 +399,15 @@ async def main():
                     if tokens:
                         bal = wallets.apply(mid, debit_for_tokens(tokens), "tokens",
                                             job_id=d.get("id"), tokens=tokens)
-                        if bal <= 0 and container_running(mid):
-                            subprocess.run(["docker", "stop", container_of(mid)],
-                                           capture_output=True)
+                        if bal <= 0 and is_running(mid):
+                            suspend(mid)
                             ledger("machine_suspended", machine=mid, balance_minor=bal)
                             print(f"[manager] {mid} SUSPENDED (balance "
                                   f"{bal / MINOR:.4f})", flush=True)
                     print(f"[manager] {mid}: published result {d.get('id')}", flush=True)
                 except Exception as e:
                     print(f"[manager] {mid}: outbox pump failed for {path}: {e}", flush=True)
-            running = container_running(mid)
+            running = is_running(mid)
             if running and not st["was_running"]:
                 st["run_started"] = time.time()
                 ledger("machine_start", machine=mid)
