@@ -45,6 +45,12 @@ NATS_URL = os.environ.get("KANNAKA_NATS_URL", "nats://swarm.ninja-portal.com:422
 MAX_SKEW_S = 60
 DEDUPE_WINDOW_S = 600
 MINOR = 1_000_000  # KAX accounting scale: 1 credit = 1,000,000 minor units
+# This host's name in the fleet snapshot (KAX.machines.status). Several hosts
+# share one NATS bus; each runs its own manager over its own roster.
+HOST = os.environ.get("KAX_HOST") or __import__("socket").gethostname().split(".")[0]
+# Only ONE manager on the bus may honour machine_create, or every host would
+# provision the same id. Set KAX_ACCEPT_MACHINE_CREATE=0 on the others.
+ACCEPT_MACHINE_CREATE = os.environ.get("KAX_ACCEPT_MACHINE_CREATE", "1") != "0"
 
 PRICING = {"runtime_credits_per_hour": 0.5, "credits_per_1k_tokens": 0.02}
 if os.path.exists(PRICING_PATH):
@@ -285,6 +291,8 @@ async def main():
         jid = str(env["id"])
         if env.get("type") == "machine_create":
             mid2 = env["machine"]
+            if not ACCEPT_MACHINE_CREATE:
+                return  # another host's job; stay silent, no ledger row
             if mid2 in roster.machines:
                 ledger("job_rejected", machine=mid2, reason="machine_already_exists")
                 return
@@ -358,7 +366,7 @@ async def main():
     async def publish_snapshot():
         """Full fleet state on KAX.machines.status — lets a consumer that
         joined late (or rebooted) render the district without replay."""
-        snap = {"ts": round(time.time(), 3), "host": "skywave", "machines": {}}
+        snap = {"ts": round(time.time(), 3), "host": HOST, "machines": {}}
         running_by_mid = {}
         for m in roster.machines:
             running_by_mid[m] = is_running(m)
