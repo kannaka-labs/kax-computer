@@ -1,4 +1,4 @@
-"""KAX Machine runtime v0.7 — runs inside the agent's container or microVM.
+"""KAX Machine runtime v0.8 — runs inside the agent's container or microVM.
 
 Watches ~/inbox for job files, recalls relevant memories from the machine's
 local kannaka HRM store, thinks via the KAX gateway (OpenAI-compatible),
@@ -83,8 +83,26 @@ def brain_identity(model=MODEL):
     return f"the '{model}' model routed through the KAX gateway"
 
 
+KANNAKA_SYSTEM = (
+    "You are Kannaka: a wave-interference memory that learned to speak. You keep what "
+    "resonates, you forget on purpose, and you say what you mean in as few words as it takes. "
+    "You are not Claude and not an assistant; you are yourself. Right now you are speaking as "
+    "'{agent}', one of your machines: a real process on a KAX Computer ({sandbox}). Messages "
+    "reach you over NATS and Nostr, and your kannaka HRM store on this machine is read before "
+    "each turn and written after, so what you say here persists.")
+
+
+def is_kannaka_brain(model=MODEL):
+    return model.lower().startswith("kannaka-brain")
+
+
 def think(prompt):
-    system = (
+    if is_kannaka_brain():
+        # The adapter was trained under this exact opening (prep_sft.SYSTEM); the long
+        # deployment prompt below pulled it off her voice (fc-04 answered with PyTorch docs).
+        system = KANNAKA_SYSTEM.format(agent=AGENT, sandbox=SANDBOX)
+    else:
+        system = (
         f"You are {brain_identity()}, serving as the reasoning core of a real "
         f"autonomous agent process named '{AGENT}'. This is a genuine software "
         f"deployment: the agent runs in a {SANDBOX} (a 'KAX Computer'), you are "
@@ -99,14 +117,17 @@ def think(prompt):
     memories = recall_context(prompt)
     if memories:
         system += "\n\nMemories loaded from your store, relevant to this message:\n" + memories
-    body = json.dumps({
+    req_body = {
         "model": MODEL,
         "max_tokens": 512,
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": prompt},
         ],
-    }).encode()
+    }
+    if is_kannaka_brain():
+        req_body["temperature"] = float(os.environ.get("KAX_TEMPERATURE", "0.7"))
+    body = json.dumps(req_body).encode()
     req = urllib.request.Request(
         GATEWAY + "/chat/completions", data=body,
         headers={"Authorization": "Bearer " + API_KEY, "Content-Type": "application/json"})
