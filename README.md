@@ -194,11 +194,52 @@ accommodations: its netstack does not implement Docker's embedded DNS
 recreated) and injected into machines via `--add-host kax-gateway:<ip>`.
 `KAX_MACHINE_RUNTIME=runc` opts a machine out.
 
-**Firecracker** remains the target for hard multi-tenancy but is blocked on
-this host: the Proxmox VM exposes no KVM (`QEMU Virtual CPU` model, no
-vmx/svm, no /dev/kvm). It needs the VM's CPU type set to `host` + nested virt
-on the Proxmox side; with that, Firecracker becomes a drop-in swap at the same
-create_machine seam.
+## Firecracker microVMs (v0.11)
+
+`--runtime firecracker` (or `KAX_MACHINE_RUNTIME=firecracker`) gives a
+machine its own KVM microVM instead of a container: a guest kernel, a
+read-only rootfs built from the same kax-machine image, and a private ext4
+data disk holding /home/kax. Hard isolation — the tenant's syscalls hit its
+own kernel, not the host's and not gVisor's. Unblocked 2026-09-05 when AE0RM
+set the Proxmox VM's CPU type to host (`/dev/kvm`, vmx).
+
+The manager's contract with a machine did not change: it still writes
+`home/inbox/*.json` and pumps `home/outbox/*.json`, and runtime.py inside the
+guest still watches the same directories. A microVM cannot bind-mount the
+host dir, so `manager/fc_backend.py` runs a per-VM **vsock shim** that
+mirrors host inbox -> guest and guest outbox -> host (newline-JSON frames,
+ack-gated moves; `machine/fc_agent.py` is the guest end). `machine/fc_init.py`
+is PID 1: mounts, the data disk, env from `<disk>/.kax/env`, agent + runtime,
+and a clean reset when the runtime hibernates — the firecracker process exits,
+which is exactly what a stopped container looks like to the manager.
+
+Host side (`scripts/fc_host_setup.sh`, root, once): firecracker + jailer
+binaries, `vhost_vsock` + `tun`, the KAX user in `kvm`, a pool of persistent
+taps (`kaxtap0..15`) owned by that user and attached to the `kax-tenants`
+bridge by `kax-fc-net.service`, and `KillMode=process` on kax-manager so VMs
+survive manager restarts (the manager re-adopts them by pidfile). No sudo at
+runtime. `scripts/fc_build_rootfs.sh` builds `/srv/kax/fc/rootfs.ext4` from
+the docker image unprivileged (`docker export` + `mkfs.ext4 -d`); the guest
+kernel is Firecracker's CI `vmlinux-6.1.155`.
+
+Each machine owns a **slot** for life (roster entry `{"runtime":
+"firecracker", "slot": n, "vcpus", "mem_mib"}`): tap `kaxtap<n>`, IP
+`172.19.100.<n+1>` on the tenant subnet, guest CID `3+n`. The gateway is
+reached by IP (`KAX_GATEWAY_TENANT_IP`) — no /etc/hosts on a read-only root.
+Measured on skywave: wake -> machine_start 1.6 s, job_in -> job_out 8 s
+(Sonnet), idle hibernate -> process gone in under a second.
+
+Traps found on the way: (1) a rootfs extracted as an unprivileged user turns
+setuid binaries (`mount`) into setuid-*that-user* — PID 1 lost root by
+exec'ing mount; init now calls mount(2) via ctypes and the build strips
+setuid bits. (2) `reboot(POWER_OFF)` only *halts* the guest and leaves the
+firecracker process alive forever; `reboot(RESTART)` with `reboot=k` is what
+makes Firecracker exit. (3) After a hibernate the host's `home/memory` is
+refreshed from the disk image with `debugfs rdump` (no mount, no root) so
+`host_memory` keeps aggregating the same directory it does for containers;
+while the VM runs, that copy is stale by design (single writer).
+Not yet: the jailer (cgroups/chroot/seccomp on top of KVM), snapshots,
+migrating an existing container machine's memory into a data disk.
 
 ## District feed + remote provisioning (v0.9-v0.10)
 
@@ -220,8 +261,7 @@ Python and V8 prints `1` where Python prints `1.0`.
 
 ## Roadmap
 
-- Firecracker microVMs once the host exposes KVM (ask for CPU=host)
+- Firecracker: jailer hardening, snapshot/restore, container -> microVM migration
 - bridge/reconcile the local wallet chain to the production KAX credit ledger
-- Firecracker once the host exposes KVM (see Sandbox isolation)
 - Komodo Deployment dogfood for machine create; snapshots/restore
-- Firecracker isolation for untrusted tenants; GPU pool via qBraid experiments
+- GPU pool via qBraid experiments

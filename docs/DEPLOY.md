@@ -26,7 +26,20 @@ one of two lab VMs on AE0RM's Proxmox behind Cloudflare Zero Trust (org
     pgdata/                     # kax-pg postgres volume
   machines/<id>/home/           # persistent home per machine -> /home/kax
     inbox[/processed] outbox[/sent] workspace memory
+  machines/<id>/fc/             # firecracker machines only (v0.11):
+    config.json home.ext4       #   VM config, private data disk (= /home/kax in the guest)
+    fc.sock v.sock console.log firecracker.pid   # live while running
+  fc/                           # shared firecracker assets (fc_build_rootfs.sh)
+    vmlinux rootfs.ext4         #   CI guest kernel 6.1.155, ro rootfs from kax-machine:0.6
 ```
+
+Firecracker host prerequisites (skywave has them since 2026-09-05): `/dev/kvm`
+(Proxmox CPU type = host), `sudo bash scripts/fc_host_setup.sh nick 16`
+(binaries, modules, tap pool `kax-fc-net.service`, KillMode=process), then
+`scripts/fc_build_rootfs.sh` + the kernel into `/srv/kax/fc/`. Deploy
+`manager/fc_backend.py` next to `manager.py`; `create_machine.py --runtime
+firecracker`. Re-run `kax-fc-net` if the `kax-tenants` network is ever
+recreated (the taps follow the bridge id).
 
 ## Containers (docker network `kax-net`)
 
