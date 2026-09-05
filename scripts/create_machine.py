@@ -115,6 +115,7 @@ def provision(
             "KAX_GATEWAY": f"http://{GATEWAY_TENANT_IP}:4000/v1",
             "KAX_API_KEY": vkey, "KAX_MODEL": model, "KAX_AGENT_ID": mid,
             "KAX_IDLE_SECS": str(idle),
+            "KAX_SANDBOX": "Firecracker microVM",
         }
         entry = fc_backend.create(mid, fc_backend.free_slot(roster), env,
                                   vcpus=max(1, int(float(cpus))), mem_mib=_mem_mib(memory))
@@ -144,6 +145,7 @@ def provision(
            "-e", f"KAX_MODEL={model}",
            "-e", f"KAX_AGENT_ID={mid}",
            "-e", f"KAX_IDLE_SECS={idle}",
+           "-e", f"KAX_SANDBOX={'gVisor-sandboxed container' if runtime == 'runsc' else 'Linux container'}",
            IMAGE, "python", "/runtime.py"]
     subprocess.run(cmd, check=True, capture_output=True)
 

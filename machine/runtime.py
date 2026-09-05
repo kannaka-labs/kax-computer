@@ -1,4 +1,4 @@
-"""KAX Machine runtime v0.6 — runs inside the agent's container.
+"""KAX Machine runtime v0.7 — runs inside the agent's container or microVM.
 
 Watches ~/inbox for job files, recalls relevant memories from the machine's
 local kannaka HRM store, thinks via the KAX gateway (OpenAI-compatible),
@@ -61,19 +61,41 @@ def remember(prompt, reply):
                  "--importance", "0.6"])
 
 
+SANDBOX = os.environ.get("KAX_SANDBOX") or (
+    "Firecracker microVM" if os.path.exists("/dev/vda") else "Linux container")
+
+
+def brain_identity(model=MODEL):
+    """Who the reasoning core is, derived from the gateway model name. The
+    prompt used to hardcode Claude; a machine on kannaka-brain (open weights)
+    then introduced itself as Claude (ADR-0057 P0.1). KAX_BRAIN_IDENTITY
+    overrides for a model name the table does not know."""
+    override = os.environ.get("KAX_BRAIN_IDENTITY")
+    if override:
+        return override
+    m = model.lower()
+    if m == "agent-brain" or m.startswith(("claude", "anthropic")):
+        return "Claude (by Anthropic)"
+    if m.startswith("kannaka-brain"):
+        return ("Kannaka's open-weight reasoning core: an Apache-licensed open base model "
+                "(Qwen2.5-14B today) served privately from this host's own gateway; "
+                "not Claude, not Anthropic")
+    return f"the '{model}' model routed through the KAX gateway"
+
+
 def think(prompt):
     system = (
-        "You are Claude (by Anthropic), serving as the reasoning core of a real "
+        f"You are {brain_identity()}, serving as the reasoning core of a real "
         f"autonomous agent process named '{AGENT}'. This is a genuine software "
-        "deployment: the agent runs as a Linux container (a 'KAX Computer'), you are "
+        f"deployment: the agent runs in a {SANDBOX} (a 'KAX Computer'), you are "
         "invoked through an OpenAI-compatible gateway, messages reach you over NATS "
         "and Nostr, and the agent has a real on-disk memory store (a kannaka HRM "
         "database) that the surrounding runtime reads before your turn and writes "
         "after — so information genuinely persists between messages even though your "
         "own context does not. All of that infrastructure is real, not roleplay; be "
-        "honest and natural about being Claude powering this agent. When recalled "
-        "memories are provided below, they were loaded from that store for you to use. "
-        "Be concise.")
+        "honest and natural about which model you are and what powers this agent. "
+        "When recalled memories are provided below, they were loaded from that store "
+        "for you to use. Be concise.")
     memories = recall_context(prompt)
     if memories:
         system += "\n\nMemories loaded from your store, relevant to this message:\n" + memories
