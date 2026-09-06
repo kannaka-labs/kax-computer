@@ -1,0 +1,16 @@
+[Unit]
+Description=NATS bridge for QuantumOS microVMs (KAX.qos.<name>.cmd request/reply, KAX.qos.<name>.status)
+After=network-online.target
+Wants=quantumos@qos-01.service quantumos@qos-02.service
+
+[Service]
+Type=simple
+User=nick
+WorkingDirectory=/srv/qos
+Environment=QOS_DIR=/srv/qos
+ExecStart=/home/nick/kax-venv/bin/python -u /srv/qos/qos_nats_bridge.py
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
