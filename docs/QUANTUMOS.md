@@ -22,6 +22,21 @@ python3 /srv/qos/qos_serial.py --name qos-01 --send "recall thx fjeld remxmbers 
 # FIELD: winner="the field remembers qos-01" slot=0 score=16148 n=1
 ```
 
+## Over the bus
+
+`scripts/qos/qos_nats_bridge.py` (`qos-bridge.service`, kax-venv, creds from `~/.kannaka-nats.env`)
+serves every socket in `/srv/qos`:
+
+```
+KAX.qos.<name>.cmd      request/reply {"line": "<qsh line>"} -> {"name","line","reply","elapsed_s"}
+KAX.qos.<name>.status   every 60 s {"name","up","pid","log_bytes","ts"}
+KAX.qos.list            request/reply -> {"instances": [...], "status": [...]}
+```
+
+Measured 2026-09-06 from debain2: imprint/recall round trips of 0.6-0.8 s per command on both
+instances. Commands are serialised per instance (one prompt per console); a line is capped at
+400 bytes and may not contain a newline.
+
 ## Where this goes
 
 - A `quantumos` runtime kind in the manager: jobs become qsh lines over the socket,
