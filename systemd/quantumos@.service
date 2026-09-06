@@ -1,0 +1,15 @@
+[Unit]
+Description=QuantumOS microVM %i on Firecracker (serial console on /srv/qos/%i.sock)
+After=network.target
+
+[Service]
+Type=simple
+User=nick
+Group=kvm
+WorkingDirectory=/srv/qos
+ExecStart=/usr/bin/python3 -u /srv/qos/qos_serial.py --name %i --config /srv/qos/%i.json --dir /srv/qos --firecracker /usr/local/bin/firecracker
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
