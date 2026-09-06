@@ -145,7 +145,8 @@ def think(prompt):
     req = urllib.request.Request(
         GATEWAY + "/chat/completions", data=body,
         headers={"Authorization": "Bearer " + API_KEY, "Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=120) as r:
+    # open-weight brains on shared CPU can take minutes under load; Claude is fast
+    with urllib.request.urlopen(req, timeout=420 if is_kannaka_brain() else 120) as r:
         d = json.load(r)
     choices = d.get("choices") or []
     content = (choices[0].get("message") or {}).get("content") if choices else None
