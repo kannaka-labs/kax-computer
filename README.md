@@ -265,3 +265,7 @@ Python and V8 prints `1` where Python prints `1.0`.
 - bridge/reconcile the local wallet chain to the production KAX credit ledger
 - Komodo Deployment dogfood for machine create; snapshots/restore
 - GPU pool via qBraid experiments
+
+## License
+
+[Space Child License v1.0](https://legal.spacechild.love/license) — source-available and peace-conditional: free for peaceful, humanitarian, commercial and defensive use; withheld for the uses in its Peace Clause. See `LICENSE` and `NOTICE`.
