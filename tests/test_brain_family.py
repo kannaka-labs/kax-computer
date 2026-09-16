@@ -75,6 +75,18 @@ def test_relay_note_names_the_message():
     assert runtime.relay_note("Tell me about the phrase 'Answer from machine'.") == ""
 
 
+def test_outbox_record_names_the_model():
+    ok = runtime.outbox_record("j1", "hello", {"total_tokens": 9}, elapsed_s=1.5, model="kannaka-brain-v1", agent="fc-04")
+    assert ok == {"id": "j1", "agent": "fc-04", "model": "kannaka-brain-v1", "reply": "hello",
+                  "usage": {"total_tokens": 9}, "elapsed_s": 1.5}, ok
+    err = runtime.outbox_record("j2", "[machine error] timed out", {}, error="timed out", model="agent-brain", agent="fc-01")
+    assert err == {"id": "j2", "agent": "fc-01", "model": "agent-brain", "reply": "[machine error] timed out",
+                   "usage": {}, "error": "timed out"}, err
+    # the defaults are the machine's own env
+    assert runtime.outbox_record("j3", "x", None)["model"] == runtime.MODEL
+    assert runtime.outbox_record("j3", "x", None)["usage"] == {}
+
+
 def test_no_peers_changes_nothing():
     assert runtime.peers_note(None) == ""
     assert runtime.peers_note([]) == ""

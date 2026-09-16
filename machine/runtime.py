@@ -250,6 +250,20 @@ def think(prompt, peers=(), commons=()):
     return (content or ""), d.get("usage", {})
 
 
+def outbox_record(jid, reply, usage, elapsed_s=None, error=None, model=MODEL, agent=AGENT):
+    """The one shape of an outbox result. `model` is the provenance line the
+    corpus exporter reads (kannaka-memory tools/corpus: generated_by =
+    reply["model"]); without it every KAX reply was attributed to agent-brain,
+    including the open-weight machines' — the exchanges most worth keeping
+    apart when the next adapter is trained on them."""
+    out = {"id": jid, "agent": agent, "model": model, "reply": reply, "usage": usage or {}}
+    if elapsed_s is not None:
+        out["elapsed_s"] = elapsed_s
+    if error is not None:
+        out["error"] = error
+    return out
+
+
 def main():
     print(f"[runtime] {AGENT} awake; watching {INBOX}", flush=True)
     deadline = time.time() + IDLE_SECS
@@ -263,8 +277,7 @@ def main():
                 reply, usage = think(job.get("prompt", ""), job.get("peers") or (),
                                      job.get("commons") or ())
                 remember(job.get("prompt", ""), reply)
-                out = {"id": jid, "agent": AGENT, "reply": reply, "usage": usage,
-                       "elapsed_s": round(time.time() - t0, 2)}
+                out = outbox_record(jid, reply, usage, elapsed_s=round(time.time() - t0, 2))
                 tmp = os.path.join(OUTBOX, f".{jid}.tmp")
                 json.dump(out, open(tmp, "w"))
                 os.replace(tmp, os.path.join(OUTBOX, f"{jid}.json"))
@@ -278,8 +291,7 @@ def main():
                 print(f"[runtime] job {path} failed: {e}", flush=True)
                 try:
                     jid = os.path.basename(path)[:-5]
-                    out = {"id": jid, "agent": AGENT, "reply": f"[machine error] {e}",
-                           "error": str(e), "usage": {}}
+                    out = outbox_record(jid, f"[machine error] {e}", {}, error=str(e))
                     tmp = os.path.join(OUTBOX, f".{jid}.tmp")
                     json.dump(out, open(tmp, "w"))
                     os.replace(tmp, os.path.join(OUTBOX, f"{jid}.json"))
