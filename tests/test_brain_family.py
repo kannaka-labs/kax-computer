@@ -87,6 +87,13 @@ def test_outbox_record_names_the_model():
     assert runtime.outbox_record("j3", "x", None)["usage"] == {}
 
 
+def test_own_model_note_only_for_kannaka_brains():
+    assert runtime.own_model_note("kannaka-brain") == "You yourself think with the open-weight brain 'kannaka-brain'. "
+    assert runtime.own_model_note("kannaka-brain-v3").endswith("'kannaka-brain-v3'. ")
+    assert runtime.own_model_note("agent-brain") == ""
+    assert runtime.own_model_note("claude-sonnet-4-5") == ""
+
+
 def test_no_peers_changes_nothing():
     assert runtime.peers_note(None) == ""
     assert runtime.peers_note([]) == ""
