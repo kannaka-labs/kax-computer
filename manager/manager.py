@@ -366,7 +366,8 @@ async def main():
     wakes = RateLimiter()
     jobs_meta = {}   # job id -> {depth, relay}; what a reply may spawn
     # Asks relayed for our own machines, until answered or timed out (relay.py).
-    pending = relay.PendingAsks(timeout_s=int(os.environ.get("KAX_ASK_TIMEOUT_S", relay.ASK_TIMEOUT_S)))
+    pending = relay.PendingAsks(timeout_s=int(os.environ.get("KAX_ASK_TIMEOUT_S", relay.ASK_TIMEOUT_S)),
+                                path=f"{BASE}/manager/pending_asks.json")
 
     async def err_cb(e):
         print("[manager] nats error:", e, flush=True)
