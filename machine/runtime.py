@@ -120,6 +120,18 @@ def brain_family(model):
     return "kannaka" if (model or "").lower().startswith("kannaka-brain") else "other"
 
 
+def own_model_note(model=MODEL):
+    """For a kannaka-brain machine: which of the family's weights it is. The
+    short Kannaka prompt names no model on purpose (the adapter's voice), so
+    once the peers line listed kin as v1 and v3, fc-03 (base) called itself
+    v3 — the only version names in its context were its neighbours'. One
+    clause before the peers line; nothing for a Claude machine, whose
+    identity line already says."""
+    if not is_kannaka_brain(model):
+        return ""
+    return f"You yourself think with the open-weight brain '{model}'. "
+
+
 def peers_note(peers, model=MODEL):
     """One short paragraph on who else is in the fleet, kin first. Kin = a
     peer thinking with the same brain family (kannaka-brain* vs the rest): it
@@ -217,7 +229,7 @@ def think(prompt, peers=(), commons=()):
                    "mistake.\n" + memories)
     note = peers_note(peers)
     if note:
-        system += "\n\n" + note
+        system += "\n\n" + own_model_note() + note
     kin = commons_note(commons)
     if kin:
         system += "\n\n" + kin
