@@ -30,9 +30,11 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 try:
     from host_memory import HostMemoryAggregate
+    from fleet import Fleet, GRACE_S
     import fc_backend
 except ImportError:  # run as a package (tests) vs flat on the host (systemd)
     from manager.host_memory import HostMemoryAggregate
+    from manager.fleet import Fleet, GRACE_S
     from manager import fc_backend
 
 BASE = os.environ.get("KAX_BASE", "/srv/kax")
@@ -116,7 +118,10 @@ pending_events = []  # ledger rows awaiting NATS publish (drained by the main lo
 
 
 def ledger(event, machine=None, **kw):
-    row = {"ts": round(time.time(), 3), "machine": machine, "event": event}
+    # `host` on every row: several managers share one bus and one district
+    # feed, and a row that does not say who wrote it is ambiguous the moment a
+    # second host exists — `job_rejected` most of all (see fleet.py).
+    row = {"ts": round(time.time(), 3), "host": HOST, "machine": machine, "event": event}
     row.update(kw)
     with open(LEDGER, "a") as f:
         f.write(json.dumps(row) + "\n")
@@ -160,6 +165,7 @@ class Wallets:
         bal = self.machines.get(mid, 0) + delta_minor
         self.machines[mid] = bal
         row = {"ts": round(time.time(), 3), "machine": mid,
+               "host": HOST,
                "event": "credit" if delta_minor >= 0 else "debit",
                "reason": reason, "minor": delta_minor, "balance_minor": bal}
         row.update(kw)
@@ -268,6 +274,7 @@ async def main():
     roster = Roster()
     wallets = Wallets()
     host_memory = HostMemoryAggregate(base=BASE)
+    fleet = Fleet(HOST)
 
     async def err_cb(e):
         print("[manager] nats error:", e, flush=True)
@@ -284,6 +291,18 @@ async def main():
         roster.reload()
         env, reason = verify(raw, subject_mid, roster)
         if env is None:
+            if reason == "unknown_machine":
+                # Not in OUR roster. Another host's machine, or nobody's? The
+                # wildcard delivers every host's inbox traffic to every
+                # manager, so this is the common case, not an attack.
+                if fleet.classify_unknown(subject_mid) == "foreign":
+                    return  # theirs; the owning manager is waking it
+                # Nobody has claimed it yet. Give the owning host a moment to
+                # (it emits job_in within ~1 s of the same message we just
+                # read), then reject out loud if it is still nobody's. Off
+                # the callback so a wait never delays the next inbox message.
+                asyncio.create_task(reject_unless_claimed(subject_mid, raw))
+                return
             ledger("job_rejected", machine=subject_mid or None, reason=reason, bytes=len(raw))
             print(f"[manager] REJECTED ({subject_mid}): {reason}", flush=True)
             return
@@ -344,8 +363,33 @@ async def main():
         ledger("job_in", machine=mid, id=jid, signer=env["signer"], bytes=len(raw))
         wake(mid)
 
+    async def reject_unless_claimed(mid, raw):
+        await asyncio.sleep(GRACE_S)
+        if fleet.classify_unknown(mid) == "foreign":
+            return
+        ledger("job_rejected", machine=mid or None, reason="unknown_machine", bytes=len(raw))
+        print(f"[manager] REJECTED ({mid}): unknown_machine (no host claims it)", flush=True)
+
+    async def on_status(msg):
+        try:
+            fleet.learn_snapshot(json.loads(msg.data.decode()))
+        except Exception:
+            pass
+
+    async def on_event(msg):
+        parts = msg.subject.split(".")
+        if len(parts) != 4:
+            return
+        try:
+            fleet.learn_event(parts[2], json.loads(msg.data.decode()))
+        except Exception:
+            pass
+
     await nc.subscribe("KAX.machine.*.inbox", cb=on_msg)
-    ledger("manager_start", version="0.11", machines=sorted(roster.machines))
+    # Learn the rest of the fleet from what it already publishes.
+    await nc.subscribe("KAX.machines.status", cb=on_status)
+    await nc.subscribe("KAX.machine.*.events", cb=on_event)
+    ledger("manager_start", version="0.12", machines=sorted(roster.machines))
 
     jobs_served = {}          # machine -> job_out count since manager start
     last_snapshot = 0.0
