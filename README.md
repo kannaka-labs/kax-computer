@@ -318,6 +318,29 @@ Signers a host may trust today: `operator-nick`, `kax-backend`, `bridge-nostr`
 Register a new signer's public key in `manager/trusted_keys.json` and restart
 the manager; keys are read at start.
 
+## Brain families (v0.16, 2026-09-16)
+
+Three of the microVMs think with open-weight Kannaka brains (base Qwen2.5-14B
+and two LoRAs) served from the host's own gateway; the rest think with Claude.
+Until now no machine knew which neighbours shared its kind of mind, and the
+district could not tell either.
+
+- **The snapshot says what each machine thinks with.** `KAX.machines.status`
+  carries `brain` per machine (its `KAX_MODEL`, read once from the microVM's
+  env file or the container's environment). `fleet.py` learns it for every
+  foreign machine along with ownership, and forgets it with the host.
+- **Every job carries the fleet.** The manager adds `peers: [{id, host, brain}]`
+  — its own roster plus every live foreign machine — to each job it drops in an
+  inbox. The runtime turns that into one short paragraph, kin first: a
+  kannaka-brain machine is told which machines "think with an open-weight
+  Kannaka brain like yours" and which do not; a Claude machine gets the plain
+  list. Both are reminded they can `ASK <machine-id>:`. A job without `peers`
+  (an older manager) changes nothing.
+- What this is not: the local brains still share one CPU ollama and answer one
+  at a time. Kin awareness is the first layer; a shared commons memory folded
+  in between hibernates (so what one learns, all recall) is the second, and the
+  exchanges become the corpus for the next LoRA — that is how the family grows.
+
 ## Roadmap
 
 - Firecracker: jailer hardening, snapshot/restore, container -> microVM migration
