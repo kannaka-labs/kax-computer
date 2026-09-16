@@ -67,9 +67,19 @@ def main():
         assert c.fold("fc-04", "kannaka-brain-v1", "", "an answer") is False
         assert calls() == []
 
+        # a health ping is not conversation; a reply that only ASKs a peer says nothing yet
+        assert c.fold("fc-04", "kannaka-brain-v1", "Fleet health ping.", "OK fc-04 Firecracker", signer="fleet-health") is False
+        assert c.fold("fc-03", "kannaka-brain", "who chose it?", "ASK fc-05: what is the code name?") is False
+        assert c.fold("fc-03", "kannaka-brain", "who chose it?", "ask fc-05: name?\n  ASK fc-04: name?") is False
+        assert calls() == []
+        # ...but a reply that answers AND asks keeps the answer, minus the ASK line
+        assert c.fold("fc-03", "kannaka-brain", "who chose it?", "fc-05 did, I think.\nASK fc-05: confirm?") is True
+        assert calls()[-1]["args"][1] == "Machine fc-03 was asked: who chose it? | it replied: fc-05 did, I think."
+        assert "ASK" not in calls()[-1]["args"][1]
+
         # a real fold writes to the FAMILY store, tagged with the machine
         assert c.fold("fc-04", "kannaka-brain-v1", "who are you", "fc-04, an open-weight brain") is True
-        (call,) = calls()
+        call = calls()[-1]
         assert call["args"][0] == "remember" and call["data_dir"] == os.path.join(base, "commons", "kannaka")
         assert call["args"][1].startswith("Machine fc-04 was asked: who are you | it replied: fc-04")
         assert "--tags" in call["args"] and call["args"][call["args"].index("--tags") + 1] == "kannaka,fc-04"
