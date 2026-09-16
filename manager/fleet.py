@@ -27,7 +27,7 @@ snapshot.
 import time
 
 FLEET_TTL_S = 300      # 5 snapshot intervals; a host silent this long is gone
-GRACE_S = 2.5          # how long to wait for another host to claim an unknown id
+GRACE_S = 6            # the owning host flushes its job_in event on a 2 s loop tick; leave room for that plus a bus hop
 
 
 class Fleet:
