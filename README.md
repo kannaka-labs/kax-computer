@@ -116,6 +116,8 @@ The economy is fail-safe and follows the electricity model:
 - debits land on `job_out` (tokens) and `machine_hibernate` (runtime)
 - balance <= 0 -> container stopped (`machine_suspended`); **disk survives**
 - top-up = signed `credit_grant` envelope (`kax_send.py <id> --grant N`);
+  or, the form KAX signs (Agent-Kax #661): `machine_credit` with integer
+  `amount_minor`, capped at 10 credits per envelope (`kax_send.py <id> --credit N`);
   debt carries through grants; machine wakes again once positive
 
 
