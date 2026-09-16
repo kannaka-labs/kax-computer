@@ -70,6 +70,32 @@ def test_envelopes_sign_and_route():
     assert len(big["prompt"]) < 4200
 
 
+
+
+def test_pending_asks_answer_and_expire():
+    class Clock:
+        t = 1_000_000.0
+
+        def __call__(self):
+            return self.t
+    clk = Clock()
+    p = relay.PendingAsks(now=clk, timeout_s=600)
+    p.add("a1", "spacechild-t1", "agent001")
+    p.add("a2", "spacechild-t1", "ghost-zz")
+    assert len(p) == 2
+    assert p.answered("a1") is True and p.answered("a1") is False, "answered once, then unknown"
+    assert p.expired() == [], "nothing has aged out yet"
+    clk.t += 601
+    gone = p.expired()
+    assert [g["ask_id"] for g in gone] == ["a2"] and gone[0]["to"] == "ghost-zz"
+    assert len(p) == 0 and p.expired() == []
+    priv = Ed25519PrivateKey.generate()
+    env = relay.timeout_envelope("manager-skywave", priv, gone[0], 601)
+    assert env["machine"] == "spacechild-t1" and env["relay"]["depth"] == 2 and env["relay"]["kind"] == "timeout"
+    assert "No answer from machine ghost-zz" in env["prompt"] and "601 seconds" in env["prompt"]
+    assert relay.may_ask(relay.depth_of(relay.relay_meta_from_envelope(env))) is False
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

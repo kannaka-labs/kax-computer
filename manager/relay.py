@@ -104,3 +104,52 @@ def relay_meta_from_envelope(env):
     d = r.get("depth")
     depth = d if isinstance(d, int) and not isinstance(d, bool) and d >= 0 else 1
     return {"depth": depth, "relay": r}
+
+
+# ---------------------------------------------------------------- timeouts
+
+ASK_TIMEOUT_S = 600     # a target that has not answered in ten minutes will not
+
+
+class PendingAsks:
+    """Asks this manager relayed on behalf of its own machines, until the
+    answer comes back or the timeout passes. Kept in memory: a manager that
+    restarts forgets them and the asker simply never hears back — fail open,
+    documented, bounded by the rate wall. Keyed by ask_id."""
+
+    def __init__(self, now=time.time, timeout_s=ASK_TIMEOUT_S):
+        self._now = now
+        self.timeout_s = timeout_s
+        self._open = {}      # ask_id -> {from, to, ts}
+
+    def add(self, ask_id, from_mid, to_mid):
+        self._open[ask_id] = {"from": from_mid, "to": to_mid, "ts": self._now()}
+
+    def answered(self, ask_id):
+        """True if it was open (and is now closed); False if unknown."""
+        return self._open.pop(ask_id, None) is not None
+
+    def expired(self):
+        """Pop and return every open ask older than the timeout."""
+        now = self._now()
+        gone = {k: v for k, v in self._open.items() if now - v["ts"] > self.timeout_s}
+        for k in gone:
+            del self._open[k]
+        return [dict(v, ask_id=k) for k, v in gone.items()]
+
+    def __len__(self):
+        return len(self._open)
+
+
+def timeout_envelope(signer, priv, pending, waited_s):
+    """The signed job the asker receives when its question was never
+    answered — depth 2 like an answer, so it cannot spawn asks either."""
+    env = {
+        "v": 1, "machine": pending["from"], "id": str(uuid.uuid4()), "ts": int(time.time()),
+        "prompt": (f"No answer from machine {pending['to']} to your question ({pending['ask_id']}) "
+                   f"within {int(waited_s)} seconds. It may be asleep with no credit, rate-limited, "
+                   f"or not exist. Do not wait for it."),
+        "signer": signer,
+        "relay": {"kind": "timeout", "from": pending["to"], "ask_id": pending["ask_id"], "depth": 2},
+    }
+    return _sign(env, priv)
