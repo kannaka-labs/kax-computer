@@ -32,10 +32,12 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 try:
     from host_memory import HostMemoryAggregate
     from fleet import Fleet, GRACE_S
+    from ratelimit import RateLimiter
     import fc_backend
 except ImportError:  # run as a package (tests) vs flat on the host (systemd)
     from manager.host_memory import HostMemoryAggregate
     from manager.fleet import Fleet, GRACE_S
+    from manager.ratelimit import RateLimiter
     from manager import fc_backend
 
 BASE = os.environ.get("KAX_BASE", "/srv/kax")
@@ -348,6 +350,7 @@ async def main():
     wallets = Wallets()
     host_memory = HostMemoryAggregate(base=BASE)
     fleet = Fleet(HOST)
+    wakes = RateLimiter()
 
     async def err_cb(e):
         print("[manager] nats error:", e, flush=True)
@@ -458,6 +461,19 @@ async def main():
             ledger("job_rejected", machine=mid, reason="insufficient_balance",
                    balance_minor=wallets.balance(mid))
             print(f"[manager] REJECTED ({mid}): insufficient_balance", flush=True)
+            return
+        if not wakes.allow(mid, entries.get(mid)):
+            # The wallet is the slow limit; this is the fast one. A looping
+            # signer hits this wall long before it can drain a wallet, and
+            # the refusal is temporary — retry_after says when. Not a ledger
+            # row per refusal (a loop would fill the ledger with them): one
+            # row, then quiet until the window moves.
+            ra = wakes.retry_after_s(mid)
+            if mid not in wakes.warned:
+                wakes.warned.add(mid)
+                ledger("job_rejected", machine=mid, reason="rate_limited", retry_after_s=ra,
+                       signer=env["signer"], id=jid)
+            print(f"[manager] REJECTED ({mid}): rate_limited, retry in {ra}s", flush=True)
             return
         job = {"id": jid, "prompt": env.get("prompt", ""), "signer": env["signer"],
                "received": time.time()}
