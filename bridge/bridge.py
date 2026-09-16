@@ -211,7 +211,12 @@ async def main():
         while True:
             try:
                 bindings.reload()
-                force = tick % 5 == 0  # every ~5 min, re-send all regardless
+                # Every tick, every binding. The docstring above promised a
+                # late joiner the pubkey within a minute; the code re-sent
+                # unchanged bindings only every five, and two listeners on
+                # 2026-09-16 each sat in that gap and concluded nothing was
+                # published. Three small messages a minute is the right price.
+                force = True
                 sent = 0
                 for mid, pub in bindings.machine_pub.items():
                     if force or last.get(mid) != pub:

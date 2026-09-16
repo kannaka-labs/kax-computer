@@ -2,9 +2,11 @@
 
 Job:    python kax_send.py <machine> "<prompt>" [--tamper|--stale|--unsigned|--replay-id ID]
 Grant:  python kax_send.py <machine> --grant <credits>
+Credit: python kax_send.py <machine> --credit <minor>      (integer minor units, the KAX-signable form)
 
 Envelope v1 (job):   {v, machine, id, ts, prompt, signer, sig}
 Envelope v1 (grant): {v, type:"credit_grant", machine, id, ts, credits, signer, sig}
+Envelope v1 (credit): {v, type:"machine_credit", machine, id, ts, amount_minor:int, signer, sig}
 sig = Ed25519 over canonical JSON (sorted keys, compact) of the envelope minus sig.
 """
 import asyncio, json, os, sys, time, uuid
@@ -17,7 +19,15 @@ args = sys.argv[2:]
 raw = bytes.fromhex(open(os.path.expanduser("~/.kannaka/kax-operator.key")).read().strip())
 priv = Ed25519PrivateKey.from_private_bytes(raw)
 
-if "--grant" in args:
+if "--credit" in args:
+    env = {
+        "v": 1, "type": "machine_credit", "machine": machine,
+        "id": str(uuid.uuid4()), "ts": int(time.time()),
+        "amount_minor": int(args[args.index("--credit") + 1]),
+        "signer": "operator-nick",
+    }
+    opts = ["credit", env["amount_minor"]]
+elif "--grant" in args:
     env = {
         "v": 1, "type": "credit_grant", "machine": machine,
         "id": str(uuid.uuid4()), "ts": round(time.time(), 3),

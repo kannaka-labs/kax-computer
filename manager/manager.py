@@ -55,6 +55,11 @@ HOST = os.environ.get("KAX_HOST") or __import__("socket").gethostname().split(".
 # provision the same id. Set KAX_ACCEPT_MACHINE_CREATE=0 on the others.
 ACCEPT_MACHINE_CREATE = os.environ.get("KAX_ACCEPT_MACHINE_CREATE", "1") != "0"
 
+# The most one `machine_credit` envelope may add. Same ceiling as the starter
+# grant inside `machine_create`: a signer that can top up without bound is a
+# signer whose compromise is unbounded. Ten credits is ~500 Sonnet jobs.
+MACHINE_CREDIT_MAX_MINOR = 10 * 1_000_000
+
 PRICING = {"runtime_credits_per_hour": 0.5, "credits_per_1k_tokens": 0.02}
 if os.path.exists(PRICING_PATH):
     PRICING.update(json.load(open(PRICING_PATH)))
@@ -220,6 +225,35 @@ def parse_docker_ts(s):
     return datetime.fromisoformat(s).astimezone(timezone.utc).timestamp()
 
 
+ENVELOPE_TYPES = ("machine_create", "credit_grant", "machine_credit")
+
+
+def envelope_kind(env):
+    """What an envelope IS, or None if it names a type this manager does not
+    know. An unknown type must never fall through to the job path — a job
+    with no prompt still wakes the machine and bills the runtime."""
+    t = env.get("type")
+    if t is None:
+        return "job"
+    return t if isinstance(t, str) and t in ENVELOPE_TYPES else None
+
+
+def machine_credit_amount(env):
+    """(amount_minor, None) for a well-formed machine_credit, else (None, reason).
+
+    Integer minor units only. `credit_grant` carries a float `credits`, and a
+    float is the cross-language hazard #513 pinned with a golden vector —
+    V8 prints 1 where Python prints 1.0 and the signature never verifies —
+    so the envelope KAX will sign takes the integer the ledger already uses
+    (Agent-Kax #661)."""
+    amt = env.get("amount_minor")
+    if isinstance(amt, bool) or not isinstance(amt, int):
+        return None, "bad_credit_amount"
+    if amt <= 0 or amt > MACHINE_CREDIT_MAX_MINOR:
+        return None, "bad_credit_amount"
+    return amt, None
+
+
 def debit_for_runtime(runtime_s):
     return -round(runtime_s / 3600 * PRICING["runtime_credits_per_hour"] * MINOR)
 
@@ -340,6 +374,11 @@ async def main():
             return
         mid = env["machine"]
         jid = str(env["id"])
+        if envelope_kind(env) is None:
+            ledger("job_rejected", machine=mid, reason="unknown_envelope_type",
+                   envelope_type=str(env.get("type"))[:40])
+            print(f"[manager] REJECTED ({mid}): unknown envelope type {env.get('type')!r}", flush=True)
+            return
         if env.get("type") == "machine_create":
             mid2 = env["machine"]
             if not ACCEPT_MACHINE_CREATE:
@@ -379,6 +418,20 @@ async def main():
                                 signer=env["signer"], grant_id=jid)
             print(f"[manager] GRANT {credits} credits -> {mid} "
                   f"(balance {bal / MINOR:.4f})", flush=True)
+            return
+        if env.get("type") == "machine_credit":
+            # KAX buying runtime for a machine (Agent-Kax #661): the one path
+            # by which credits flow INTO a wallet after birth. Integer minor
+            # units, capped per envelope, any trusted signer, hash-chained
+            # like every wallet mutation, mirrored to the district feed.
+            amt, why = machine_credit_amount(env)
+            if amt is None:
+                ledger("job_rejected", machine=mid, reason=why)
+                print(f"[manager] REJECTED ({mid}): {why}", flush=True)
+                return
+            bal = wallets.apply(mid, amt, "machine_credit", signer=env["signer"], credit_id=jid)
+            print(f"[manager] CREDIT {amt / MINOR:.4f} credits -> {mid} "
+                  f"(balance {bal / MINOR:.4f}, signer {env['signer']})", flush=True)
             return
         if wallets.balance(mid) <= 0:
             ledger("job_rejected", machine=mid, reason="insufficient_balance",
@@ -421,7 +474,7 @@ async def main():
     # Learn the rest of the fleet from what it already publishes.
     await nc.subscribe("KAX.machines.status", cb=on_status)
     await nc.subscribe("KAX.machine.*.events", cb=on_event)
-    ledger("manager_start", version="0.12", machines=sorted(roster.machines))
+    ledger("manager_start", version="0.13", machines=sorted(roster.machines))
 
     jobs_served = {}          # machine -> job_out count since manager start
     last_snapshot = 0.0
