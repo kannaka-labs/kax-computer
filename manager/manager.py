@@ -31,12 +31,14 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 try:
     from host_memory import HostMemoryAggregate
+    from commons import Commons
     from fleet import Fleet, GRACE_S
     from ratelimit import RateLimiter
     import relay
     import fc_backend
 except ImportError:  # run as a package (tests) vs flat on the host (systemd)
     from manager.host_memory import HostMemoryAggregate
+    from manager.commons import Commons
     from manager.fleet import Fleet, GRACE_S
     from manager.ratelimit import RateLimiter
     from manager import relay
@@ -413,6 +415,7 @@ async def main():
     roster = Roster()
     wallets = Wallets()
     host_memory = HostMemoryAggregate(base=BASE)
+    commons = Commons(base=BASE, log=lambda m: print(f"[manager] {m}", flush=True))
     fleet = Fleet(HOST)
     wakes = RateLimiter()
     jobs_meta = {}   # job id -> {depth, relay}; what a reply may spawn
@@ -553,12 +556,17 @@ async def main():
             return
         job = {"id": jid, "prompt": env.get("prompt", ""), "signer": env["signer"],
                "received": time.time(), "peers": peers_for(mid)}
+        brain = machine_brain(mid)
+        if commons.enabled(brain):
+            # Off-loop: a kannaka spawn must not stall the inbox subscription.
+            job["commons"] = await asyncio.to_thread(commons.recall, mid, brain, job["prompt"])
         inbox = os.path.join(home_of(mid), "inbox")
         os.makedirs(inbox, exist_ok=True)
         tmp = os.path.join(inbox, f".{jid}.tmp")
         json.dump(job, open(tmp, "w"))
         os.replace(tmp, os.path.join(inbox, f"{jid}.json"))
         jobs_meta[jid] = relay.relay_meta_from_envelope(env)
+        jobs_meta[jid]["prompt"] = job["prompt"]
         r_in = env.get("relay")
         if isinstance(r_in, dict) and r_in.get("kind") in ("answer", "timeout"):
             pending.answered(str(r_in.get("ask_id", "")))  # the asker heard back
@@ -686,7 +694,12 @@ async def main():
                             print(f"[manager] {mid} SUSPENDED (balance "
                                   f"{bal / MINOR:.4f})", flush=True)
                     print(f"[manager] {mid}: published result {d.get('id')}", flush=True)
+                    meta = jobs_meta.get(str(d.get("id") or "")) or {}
                     await relay_followups(mid, d)
+                    brain = machine_brain(mid)
+                    if commons.enabled(brain) and meta.get("prompt"):
+                        if await asyncio.to_thread(commons.fold, mid, brain, meta["prompt"], d.get("reply")):
+                            ledger("commons_fold", machine=mid, id=d.get("id"))
                 except Exception as e:
                     print(f"[manager] {mid}: outbox pump failed for {path}: {e}", flush=True)
             running = is_running(mid)

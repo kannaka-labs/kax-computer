@@ -336,10 +336,20 @@ district could not tell either.
   Kannaka brain like yours" and which do not; a Claude machine gets the plain
   list. Both are reminded they can `ASK <machine-id>:`. A job without `peers`
   (an older manager) changes nothing.
+- **A commons memory per family (layer 2, `manager/commons.py`).** One shared
+  kannaka HRM store per brain family on the host (`/srv/kax/commons/<family>`),
+  fed from what the manager already holds: after every real answer the exchange
+  is remembered there (`remember`, never `import`; tagged with the machine), and
+  before every job the manager recalls the top few commons memories for the
+  prompt — the asking machine's own left out — and carries them in the job as
+  `commons`. The runtime shows them as "what your kin remember", their words and
+  not facts about the machine. Off by default for the Claude family
+  (`KAX_COMMONS_FAMILIES=kannaka`); each fold is a `commons_fold` ledger row.
+  Both spawns run off-loop so the NATS heartbeat never waits on a recall.
 - What this is not: the local brains still share one CPU ollama and answer one
-  at a time. Kin awareness is the first layer; a shared commons memory folded
-  in between hibernates (so what one learns, all recall) is the second, and the
-  exchanges become the corpus for the next LoRA — that is how the family grows.
+  at a time. Kin awareness and the commons give three slow machines one shared
+  past; the exchanges become the corpus for the next LoRA — that is how the
+  family grows in weight, across days rather than per message.
 
 ## Roadmap
 
