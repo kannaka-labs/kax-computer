@@ -323,17 +323,23 @@ async def main():
         roster.reload()
         env, reason = verify(raw, subject_mid, roster)
         if env is None:
-            if reason == "unknown_machine":
-                # Not in OUR roster. Another host's machine, or nobody's? The
+            if subject_mid not in roster.machines:
+                # Not in OUR roster, whatever the reason verify gave. The
                 # wildcard delivers every host's inbox traffic to every
-                # manager, so this is the common case, not an attack.
+                # manager, so this is the common case, not an attack — and
+                # it is not only `unknown_machine`: another host's bridge
+                # signs with a signer THIS host does not trust, and verify
+                # says unsigned_or_unknown_signer before it ever reaches the
+                # roster check (caught live 2026-09-16 on the first debain2
+                # bridge wake). Another host's machine, or nobody's?
                 if fleet.classify_unknown(subject_mid) == "foreign":
-                    return  # theirs; the owning manager is waking it
-                # Nobody has claimed it yet. Give the owning host a moment to
+                    return  # theirs; the owning manager is handling it
+                # Nobody has claimed it yet. Give the owning host a moment
                 # (it emits job_in within ~1 s of the same message we just
-                # read), then reject out loud if it is still nobody's. Off
-                # the callback so a wait never delays the next inbox message.
-                asyncio.create_task(reject_unless_claimed(subject_mid, raw))
+                # read), then reject out loud, with verify's real reason, if
+                # it is still nobody's. Off the callback so a wait never
+                # delays the next inbox message.
+                asyncio.create_task(reject_unless_claimed(subject_mid, raw, reason))
                 return
             ledger("job_rejected", machine=subject_mid or None, reason=reason, bytes=len(raw))
             print(f"[manager] REJECTED ({subject_mid}): {reason}", flush=True)
@@ -395,12 +401,12 @@ async def main():
         ledger("job_in", machine=mid, id=jid, signer=env["signer"], bytes=len(raw))
         wake(mid)
 
-    async def reject_unless_claimed(mid, raw):
+    async def reject_unless_claimed(mid, raw, reason="unknown_machine"):
         await asyncio.sleep(GRACE_S)
         if fleet.classify_unknown(mid) == "foreign":
             return
-        ledger("job_rejected", machine=mid or None, reason="unknown_machine", bytes=len(raw))
-        print(f"[manager] REJECTED ({mid}): unknown_machine (no host claims it)", flush=True)
+        ledger("job_rejected", machine=mid or None, reason=reason, bytes=len(raw))
+        print(f"[manager] REJECTED ({mid}): {reason} (no host claims it)", flush=True)
 
     async def on_status(msg):
         try:
