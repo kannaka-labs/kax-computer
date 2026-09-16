@@ -365,6 +365,8 @@ async def main():
     fleet = Fleet(HOST)
     wakes = RateLimiter()
     jobs_meta = {}   # job id -> {depth, relay}; what a reply may spawn
+    # Asks relayed for our own machines, until answered or timed out (relay.py).
+    pending = relay.PendingAsks(timeout_s=int(os.environ.get("KAX_ASK_TIMEOUT_S", relay.ASK_TIMEOUT_S)))
 
     async def err_cb(e):
         print("[manager] nats error:", e, flush=True)
@@ -497,6 +499,9 @@ async def main():
         json.dump(job, open(tmp, "w"))
         os.replace(tmp, os.path.join(inbox, f"{jid}.json"))
         jobs_meta[jid] = relay.relay_meta_from_envelope(env)
+        r_in = env.get("relay")
+        if isinstance(r_in, dict) and r_in.get("kind") in ("answer", "timeout"):
+            pending.answered(str(r_in.get("ask_id", "")))  # the asker heard back
         ledger("job_in", machine=mid, id=jid, signer=env["signer"], bytes=len(raw))
         wake(mid)
 
@@ -521,6 +526,7 @@ async def main():
                 env = relay.ask_envelope(MANAGER_SIGNER, MANAGER_PRIV, mid, ask)
                 await nc.publish(f"KAX.machine.{env['machine']}.inbox", json.dumps(env).encode())
                 ledger("relay_ask", machine=mid, to=env["machine"], ask_id=env["id"])
+                pending.add(env["id"], mid, env["machine"])
                 print(f"[manager] {mid}: ask -> {env['machine']} ({env['id']})", flush=True)
         await nc.flush()
 
@@ -633,6 +639,17 @@ async def main():
                 print(f"[manager] {mid} hibernated after {secs}s", flush=True)
             st["was_running"] = running
         await publish_events()
+        # An ask nobody answered: tell the asker, once, so it stops waiting.
+        if MANAGER_PRIV is not None:
+            for gone in pending.expired():
+                env_t = relay.timeout_envelope(MANAGER_SIGNER, MANAGER_PRIV, gone, pending.timeout_s)
+                try:
+                    await nc.publish(f"KAX.machine.{env_t['machine']}.inbox", json.dumps(env_t).encode())
+                    await nc.flush()
+                    ledger("relay_timeout", machine=gone["from"], to=gone["to"], ask_id=gone["ask_id"])
+                    print(f"[manager] {gone['from']}: no answer from {gone['to']} ({gone['ask_id']}) — told it", flush=True)
+                except Exception as e:
+                    print(f"[manager] timeout notice failed: {e}", flush=True)
         if time.time() - last_snapshot > 60:
             last_snapshot = time.time()
             await publish_snapshot()
