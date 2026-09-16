@@ -567,6 +567,7 @@ async def main():
         os.replace(tmp, os.path.join(inbox, f"{jid}.json"))
         jobs_meta[jid] = relay.relay_meta_from_envelope(env)
         jobs_meta[jid]["prompt"] = job["prompt"]
+        jobs_meta[jid]["signer"] = env["signer"]
         r_in = env.get("relay")
         if isinstance(r_in, dict) and r_in.get("kind") in ("answer", "timeout"):
             pending.answered(str(r_in.get("ask_id", "")))  # the asker heard back
@@ -698,7 +699,8 @@ async def main():
                     await relay_followups(mid, d)
                     brain = machine_brain(mid)
                     if commons.enabled(brain) and meta.get("prompt"):
-                        if await asyncio.to_thread(commons.fold, mid, brain, meta["prompt"], d.get("reply")):
+                        if await asyncio.to_thread(commons.fold, mid, brain, meta["prompt"], d.get("reply"),
+                                                   meta.get("signer")):
                             ledger("commons_fold", machine=mid, id=d.get("id"))
                 except Exception as e:
                     print(f"[manager] {mid}: outbox pump failed for {path}: {e}", flush=True)

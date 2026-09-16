@@ -26,6 +26,17 @@ import subprocess
 FAMILIES = tuple(f for f in os.environ.get("KAX_COMMONS_FAMILIES", "kannaka").split(",") if f)
 TOP_K = int(os.environ.get("KAX_COMMONS_TOP_K", "3"))
 IMPORTANCE = os.environ.get("KAX_COMMONS_IMPORTANCE", "0.6")
+# Signers whose jobs are not conversation: the nightly sweep asks every
+# machine for "OK" — folding that would fill the commons with pings.
+SKIP_SIGNERS = frozenset(s for s in os.environ.get("KAX_COMMONS_SKIP_SIGNERS", "fleet-health").split(",") if s)
+
+
+def knowledge(reply):
+    """The part of a reply worth remembering: everything but ASK lines. A
+    reply that is only an ASK (the machine deferred to a peer) says nothing
+    yet — the peer's answer is the knowledge, and it is folded on its own."""
+    lines = [l for l in (reply or "").splitlines() if not l.strip().upper().startswith("ASK ")]
+    return "\n".join(lines).strip()
 
 
 def brain_family(model):
@@ -52,16 +63,20 @@ class Commons:
 
     # -- writing: after a real answer ----------------------------------------
 
-    def fold(self, mid, brain, prompt, reply):
+    def fold(self, mid, brain, prompt, reply, signer=None):
         """Remember one exchange into the family's commons. Returns True when
         a memory was written. Empty or failed replies are not knowledge and
         are not folded (an empty turn remembered teaches silence — the same
-        self-poisoning loop the runtime guards against)."""
-        if not self.enabled(brain):
+        self-poisoning loop the runtime guards against); neither is a health
+        ping (SKIP_SIGNERS) nor a reply that only asked a peer."""
+        if not self.enabled(brain) or signer in SKIP_SIGNERS:
             return False
         prompt = (prompt or "").strip()
         reply = (reply or "").strip()
         if not prompt or not reply or reply.startswith("[machine error]"):
+            return False
+        reply = knowledge(reply)
+        if not reply:
             return False
         family = brain_family(brain)
         store = self.store(family)
