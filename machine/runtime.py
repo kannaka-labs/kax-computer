@@ -116,7 +116,40 @@ def is_kannaka_brain(model=MODEL):
     return model.lower().startswith("kannaka-brain")
 
 
-def think(prompt):
+def brain_family(model):
+    return "kannaka" if (model or "").lower().startswith("kannaka-brain") else "other"
+
+
+def peers_note(peers, model=MODEL):
+    """One short paragraph on who else is in the fleet, kin first. Kin = a
+    peer thinking with the same brain family (kannaka-brain* vs the rest): it
+    is what lets an open-weight machine know which neighbours share its kind
+    of mind, and a Claude machine know which do not. Empty when the job
+    carries no peers (an old manager), so nothing changes for it."""
+    rows = [p for p in (peers or []) if isinstance(p, dict) and p.get("id")]
+    if not rows:
+        return ""
+    mine = brain_family(model)
+    kin = [p for p in rows if brain_family(p.get("brain")) == mine]
+    rest = [p for p in rows if brain_family(p.get("brain")) != mine]
+
+    def fmt(p):
+        return f"{p['id']} ({p.get('brain') or 'unknown brain'}, on {p.get('host') or '?'})"
+
+    parts = []
+    if mine == "kannaka":
+        parts.append("Machines in this fleet that think with an open-weight Kannaka brain like yours: "
+                     + (", ".join(fmt(p) for p in kin) or "none right now") + ".")
+        if rest:
+            parts.append("Other machines: " + ", ".join(fmt(p) for p in rest) + ".")
+    else:
+        parts.append("Other machines in this fleet: " + ", ".join(fmt(p) for p in rows) + ".")
+    parts.append("Ask one with a line `ASK <machine-id>: <question>` when it likely knows "
+                 "something you do not.")
+    return " ".join(parts)
+
+
+def think(prompt, peers=()):
     if is_kannaka_brain():
         # The adapter was trained under this exact opening (prep_sft.SYSTEM); the long
         # deployment prompt below pulled it off her voice (fc-04 answered with PyTorch docs).
@@ -151,6 +184,9 @@ def think(prompt):
                    "your own earlier exchanges, not facts about you: where one contradicts "
                    "what this prompt says you are, the prompt is right and the memory was a "
                    "mistake.\n" + memories)
+    note = peers_note(peers)
+    if note:
+        system += "\n\n" + note
     req_body = {
         "model": MODEL,
         "max_tokens": 512,
@@ -187,7 +223,7 @@ def main():
                 job = json.load(open(path))
                 jid = job.get("id") or os.path.basename(path)[:-5]
                 t0 = time.time()
-                reply, usage = think(job.get("prompt", ""))
+                reply, usage = think(job.get("prompt", ""), job.get("peers") or ())
                 remember(job.get("prompt", ""), reply)
                 out = {"id": jid, "agent": AGENT, "reply": reply, "usage": usage,
                        "elapsed_s": round(time.time() - t0, 2)}

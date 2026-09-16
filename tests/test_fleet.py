@@ -64,6 +64,28 @@ def test_ownership_expires():
     assert f.classify_unknown("fc-02") == "foreign"
 
 
+def test_snapshot_teaches_brain_and_peers_lists_live_foreigners():
+    clk = Clock()
+    f = fleet.Fleet("skywave", now=clk)
+    f.learn_snapshot({"host": "debain2", "machines": {
+        "fc-03": {"brain": "kannaka-brain"}, "fc-02": {"brain": "agent-brain"}, "fc-09": {}}})
+    assert f.brain_of("fc-03") == "kannaka-brain"
+    assert f.brain_of("fc-09") is None, "no brain announced -> None, not a guess"
+    assert f.brain_of("fc-01") is None, "our own / unknown machine has no foreign brain"
+    assert f.peers() == [
+        {"id": "fc-02", "host": "debain2", "brain": "agent-brain"},
+        {"id": "fc-03", "host": "debain2", "brain": "kannaka-brain"},
+        {"id": "fc-09", "host": "debain2", "brain": None},
+    ]
+    # own snapshot teaches nothing, so our machines never appear as foreign peers
+    f.learn_snapshot({"host": "skywave", "machines": {"fc-01": {"brain": "agent-brain"}}})
+    assert all(p["id"] != "fc-01" for p in f.peers())
+    # a host silent past the TTL takes its machines (and their brains) with it
+    clk.t += fleet.FLEET_TTL_S + 1
+    assert f.peers() == []
+    assert f.brain_of("fc-03") is None
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

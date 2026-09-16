@@ -94,6 +94,37 @@ def container_of(mid):
     return f"kax-machine-{mid}"
 
 
+brains = {}   # machine id -> KAX_MODEL; a model changes only by recreating the machine
+
+
+def parse_env_model(text):
+    for line in (text or "").splitlines():
+        if line.startswith("KAX_MODEL="):
+            return line.split("=", 1)[1].strip().strip('"') or None
+    return None
+
+
+def machine_brain(mid):
+    """The gateway model this machine thinks with (its KAX_MODEL): a microVM's
+    from the env file on its data disk, a container's from docker inspect.
+    Read once per machine; None (not cached) when neither source has it."""
+    if mid in brains:
+        return brains[mid]
+    model = None
+    try:
+        model = parse_env_model(open(os.path.join(home_of(mid), ".kax", "env")).read())
+    except OSError:
+        try:
+            out = subprocess.run(["docker", "inspect", "-f", "{{range .Config.Env}}{{println .}}{{end}}",
+                                  container_of(mid)], capture_output=True, text=True, timeout=10).stdout
+            model = parse_env_model(out)
+        except Exception:
+            model = None
+    if model:
+        brains[mid] = model
+    return model
+
+
 # roster entry per machine ({} for containers; {"runtime": "firecracker",
 # "slot": n, ...} for microVMs) — the runtime dispatch key
 entries = {}
@@ -385,6 +416,14 @@ async def main():
     fleet = Fleet(HOST)
     wakes = RateLimiter()
     jobs_meta = {}   # job id -> {depth, relay}; what a reply may spawn
+
+    def peers_for(mid):
+        """Every other machine this one could ASK, with the brain each thinks
+        with: our roster, then what other hosts' snapshots taught fleet.py.
+        Carried in the job so a machine can tell its kin from the rest."""
+        own = [{"id": m, "host": HOST, "brain": machine_brain(m)}
+               for m in sorted(roster.machines) if m != mid]
+        return own + fleet.peers()
     # Asks relayed for our own machines, until answered or timed out (relay.py).
     pending = relay.PendingAsks(timeout_s=int(os.environ.get("KAX_ASK_TIMEOUT_S", relay.ASK_TIMEOUT_S)),
                                 path=f"{BASE}/manager/pending_asks.json")
@@ -513,7 +552,7 @@ async def main():
             print(f"[manager] REJECTED ({mid}): rate_limited, retry in {ra}s", flush=True)
             return
         job = {"id": jid, "prompt": env.get("prompt", ""), "signer": env["signer"],
-               "received": time.time()}
+               "received": time.time(), "peers": peers_for(mid)}
         inbox = os.path.join(home_of(mid), "inbox")
         os.makedirs(inbox, exist_ok=True)
         tmp = os.path.join(inbox, f".{jid}.tmp")
@@ -607,6 +646,7 @@ async def main():
                 "running": running_by_mid[m],
                 "balance_minor": wallets.balance(m),
                 "jobs_served": jobs_served.get(m, 0),
+                "brain": machine_brain(m),
             }
         # The host's memory is the aggregate of its machines' (counts, never
         # contents). Internally rate-limited; between refreshes it serves its

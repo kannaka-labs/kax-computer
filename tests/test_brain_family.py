@@ -1,0 +1,78 @@
+"""brain-family unit test — plain python, no gateway, no docker.
+Run: python tests/test_brain_family.py
+Covers: the manager reads a machine's model from its env text (quoted or
+bare, missing -> None); the runtime's fleet note puts kin first for a
+kannaka-brain machine, lists everyone for a Claude machine, always carries
+the ASK instruction, and is empty when a job carries no peers (an old
+manager) so nothing changes for that machine.
+"""
+import os
+import sys
+import tempfile
+
+BASE = tempfile.mkdtemp()
+os.environ["KAX_BASE"] = BASE
+os.makedirs(os.path.join(BASE, "manager"), exist_ok=True)
+open(os.path.join(BASE, "manager", "trusted_keys.json"), "w").write("{}")
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "manager"))
+import manager  # noqa: E402
+
+# runtime.py needs a gateway + key at import and lays out its home dir
+os.environ.setdefault("KAX_GATEWAY", "http://127.0.0.1:1/v1")
+os.environ.setdefault("KAX_API_KEY", "sk-test")
+os.environ["KAX_HOME"] = os.path.join(BASE, "home")
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "machine"))
+import runtime  # noqa: E402
+
+PEERS = [
+    {"id": "fc-04", "host": "debain2", "brain": "kannaka-brain-v1"},
+    {"id": "fc-05", "host": "debain2", "brain": "kannaka-brain-v3"},
+    {"id": "agent001", "host": "skywave", "brain": "agent-brain"},
+    {"id": "fc-09", "host": "debain2", "brain": None},
+    "garbage", {"host": "x"},
+]
+
+
+def test_parse_env_model():
+    assert manager.parse_env_model("HOME=/home/kax\nKAX_MODEL=kannaka-brain-v1\nKAX_AGENT_ID=fc-04\n") == "kannaka-brain-v1"
+    assert manager.parse_env_model('KAX_MODEL="agent-brain"\n') == "agent-brain"
+    assert manager.parse_env_model("KAX_MODEL=\n") is None
+    assert manager.parse_env_model("KAX_AGENT_ID=fc-01\n") is None
+    assert manager.parse_env_model("") is None
+
+
+def test_kannaka_machine_sees_kin_first():
+    note = runtime.peers_note(PEERS, model="kannaka-brain")
+    assert note.startswith("Machines in this fleet that think with an open-weight Kannaka brain like yours: "
+                           "fc-04 (kannaka-brain-v1, on debain2), fc-05 (kannaka-brain-v3, on debain2)."), note
+    assert "Other machines: agent001 (agent-brain, on skywave), fc-09 (unknown brain, on debain2)." in note
+    assert "ASK <machine-id>: <question>" in note
+    assert "garbage" not in note
+
+
+def test_kannaka_machine_with_no_kin_is_told_so():
+    note = runtime.peers_note([{"id": "agent001", "host": "skywave", "brain": "agent-brain"}],
+                              model="kannaka-brain-v3")
+    assert "like yours: none right now." in note, note
+    assert "Other machines: agent001" in note
+
+
+def test_claude_machine_lists_everyone():
+    note = runtime.peers_note(PEERS, model="agent-brain")
+    assert note.startswith("Other machines in this fleet: fc-04 (kannaka-brain-v1, on debain2), "), note
+    assert "like yours" not in note
+    assert "ASK <machine-id>" in note
+
+
+def test_no_peers_changes_nothing():
+    assert runtime.peers_note(None) == ""
+    assert runtime.peers_note([]) == ""
+    assert runtime.peers_note(["garbage", {"host": "x"}]) == ""
+
+
+if __name__ == "__main__":
+    for name, fn in sorted(globals().items()):
+        if name.startswith("test_") and callable(fn):
+            fn()
+            print("ok", name)
+    print("all brain_family tests passed")

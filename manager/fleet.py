@@ -35,6 +35,7 @@ class Fleet:
         self.own_host = own_host
         self._now = now
         self._owner = {}   # machine id -> (host, last_seen)
+        self._brain = {}   # machine id -> the model it thinks with, if its host said
 
     # --- learning -----------------------------------------------------------
 
@@ -51,6 +52,9 @@ class Fleet:
             if isinstance(mid, str) and mid:
                 self._owner[mid] = (host, self._now())
                 n += 1
+                ent = machines.get(mid) if isinstance(machines, dict) else None
+                if isinstance(ent, dict) and isinstance(ent.get("brain"), str):
+                    self._brain[mid] = ent["brain"]
         return n
 
     def learn_event(self, mid, row):
@@ -74,6 +78,21 @@ class Fleet:
             del self._owner[mid]
             return None
         return host
+
+    def brain_of(self, mid):
+        """The model a foreign machine thinks with, as its host last announced."""
+        return self._brain.get(mid) if self.owner_of(mid) else None
+
+    def peers(self):
+        """Every live foreign machine as {id, host, brain}, sorted by id — what
+        a job carries so a machine knows who else it could ASK, and which of
+        them share its kind of brain."""
+        out = []
+        for mid in sorted(self._owner):
+            host = self.owner_of(mid)
+            if host:
+                out.append({"id": mid, "host": host, "brain": self._brain.get(mid)})
+        return out
 
     def classify_unknown(self, mid):
         """For an id that is NOT in our roster: 'foreign' if another host
