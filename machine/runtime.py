@@ -86,8 +86,14 @@ def brain_identity(model=MODEL):
     if override:
         return override
     m = model.lower()
-    if m == "agent-brain" or m.startswith(("claude", "anthropic")):
-        return "Claude (by Anthropic)"
+    if m == "agent-brain":
+        # The alias is pinned to claude-sonnet-4-5 in gateway/config.yaml on
+        # every host. Say the version: without it the model guessed, and
+        # every container-generation machine introduced itself as
+        # "Claude 3.5 Sonnet" on 2026-09-16. If the alias moves, move this.
+        return "Claude Sonnet 4.5 (by Anthropic), reached as the KAX gateway alias agent-brain"
+    if m.startswith(("claude", "anthropic")):
+        return f"Claude (by Anthropic), model '{model}' via the KAX gateway"
     if m.startswith("kannaka-brain"):
         return ("Kannaka's open-weight reasoning core: an Apache-licensed open base model "
                 "(Qwen2.5-14B today) served privately from this host's own gateway; "
