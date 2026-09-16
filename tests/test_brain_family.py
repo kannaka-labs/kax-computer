@@ -64,6 +64,17 @@ def test_claude_machine_lists_everyone():
     assert "ASK <machine-id>" in note
 
 
+def test_relay_note_names_the_message():
+    a = runtime.relay_note("Answer from machine fc-05 to your question (abc): The code name is Triptych.")
+    assert a.startswith("This message is the answer") and "Do not repeat it" in a and "ASK" in a
+    t = runtime.relay_note("No answer from machine fc-05 to your question (abc) within 600s.")
+    assert t.startswith("The machine you asked did not answer") and "Do not ask again" in t
+    assert runtime.relay_note("Which machines are your kin?") == ""
+    assert runtime.relay_note("") == "" and runtime.relay_note(None) == ""
+    # an ordinary prompt that merely mentions the phrase mid-sentence is not a relay
+    assert runtime.relay_note("Tell me about the phrase 'Answer from machine'.") == ""
+
+
 def test_no_peers_changes_nothing():
     assert runtime.peers_note(None) == ""
     assert runtime.peers_note([]) == ""

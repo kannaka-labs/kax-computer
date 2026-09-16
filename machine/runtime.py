@@ -162,6 +162,24 @@ def commons_note(items):
             "this prompt, the prompt is right.\n" + "\n".join(f"- {c}" for c in rows))
 
 
+def relay_note(prompt):
+    """A relayed message names itself in its first words (relay.py): an
+    answer to a question this machine asked, or word that none came. Say
+    what to do with it. fc-03 (base kannaka-brain) took "Answer from machine
+    fc-05: …" as a pattern to copy and replied with an ASK line of its own
+    (2026-09-16); the Claude prompt explains the mechanism, the short
+    kannaka-brain prompt did not."""
+    p = (prompt or "").lstrip()
+    if p.startswith("Answer from machine "):
+        return ("This message is the answer to a question you asked another machine earlier. "
+                "Use it: say what you learned, in your own words. Do not repeat it, do not "
+                "write an ASK line, and do not ask again.")
+    if p.startswith("No answer from machine "):
+        return ("The machine you asked did not answer in time. Say so plainly and give your "
+                "best answer from what you know. Do not ask again.")
+    return ""
+
+
 def think(prompt, peers=(), commons=()):
     if is_kannaka_brain():
         # The adapter was trained under this exact opening (prep_sft.SYSTEM); the long
@@ -203,6 +221,9 @@ def think(prompt, peers=(), commons=()):
     kin = commons_note(commons)
     if kin:
         system += "\n\n" + kin
+    relayed = relay_note(prompt)
+    if relayed:
+        system += "\n\n" + relayed
     req_body = {
         "model": MODEL,
         "max_tokens": 512,
