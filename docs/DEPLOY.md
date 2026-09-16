@@ -107,3 +107,14 @@ that key's public half under the same name in that host's
 at start). A second bridge signing as `bridge-nostr` with a different key
 fails `bad_signature` on every wake. Done on debain2 2026-09-16.
 
+## Nightly fleet health (fleet-health signer)
+
+`scripts/fleet_health.py` wakes every machine in the fleet ONE AT A TIME with
+a tiny signed job and records wake/reply latency, tokens and OK/FAIL to
+`$KAX_BASE/health/log.jsonl` and `KAX.fleet.health`. Serial on purpose: the
+local-model machines share one CPU and one ollama with the served brain and
+time out when fired together. It learns the fleet from `KAX.machines.status`,
+so one cron on one host covers every host. Signer `fleet-health`
+(`$KAX_BASE/health/fleet-health.key`, generated on debain2 2026-09-16) must be
+in every host's trusted_keys.json. Cron on debain2: 03:30 UTC daily.
+
