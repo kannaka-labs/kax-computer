@@ -254,6 +254,13 @@ def machine_credit_amount(env):
     return amt, None
 
 
+def job_prompt_ok(env):
+    """A job must carry a non-blank prompt string; anything else is refused
+    before the wake, not after the bill."""
+    p = env.get("prompt")
+    return isinstance(p, str) and bool(p.strip())
+
+
 def debit_for_runtime(runtime_s):
     return -round(runtime_s / 3600 * PRICING["runtime_credits_per_hour"] * MINOR)
 
@@ -438,6 +445,14 @@ async def main():
             bal = wallets.apply(mid, amt, "machine_credit", signer=env["signer"], credit_id=jid)
             print(f"[manager] CREDIT {amt / MINOR:.4f} credits -> {mid} "
                   f"(balance {bal / MINOR:.4f}, signer {env['signer']})", flush=True)
+            return
+        if not job_prompt_ok(env):
+            # An empty job still wakes the machine, bills the runtime and
+            # gets a paragraph of "I notice this is an empty message" back
+            # (spacechild-t1, 2026-09-16 11:44Z, 332 tokens for nothing).
+            # Nothing to do is not a job.
+            ledger("job_rejected", machine=mid, reason="empty_prompt")
+            print(f"[manager] REJECTED ({mid}): empty_prompt", flush=True)
             return
         if wallets.balance(mid) <= 0:
             ledger("job_rejected", machine=mid, reason="insufficient_balance",
