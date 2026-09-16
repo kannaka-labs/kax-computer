@@ -21,6 +21,7 @@ import asyncio
 import glob
 import json
 import os
+import re
 import subprocess
 import time
 
@@ -101,7 +102,14 @@ class Roster:
         for mid in data:
             entries[mid] = data[mid] if isinstance(data[mid], dict) else {}
             if mid not in self.machines:
-                self.machines[mid] = {"was_running": is_running(mid), "run_started": None}
+                running = is_running(mid)
+                # A machine found running at roster load outlived a manager
+                # restart (KillMode=process). Its runtime is billed from
+                # run_started at hibernate, and None here billed seven minutes
+                # of microVM time as -0.0 on 2026-09-16. Recover the start
+                # time from what the runtime left on disk instead.
+                self.machines[mid] = {"was_running": running,
+                                      "run_started": started_at(mid) if running else None}
                 os.makedirs(os.path.join(home_of(mid), "outbox", "sent"), exist_ok=True)
                 kind = "microvm" if is_firecracker(mid) else "container"
                 print(f"[manager] roster: watching {mid} ({kind})", flush=True)
@@ -186,6 +194,30 @@ class Wallets:
 
 def debit_for_tokens(tokens):
     return -round(tokens / 1000 * PRICING["credits_per_1k_tokens"] * MINOR)
+
+
+def started_at(mid, now=time.time):
+    """When a running machine actually started, from durable evidence: the
+    firecracker pidfile is written at spawn, and docker records StartedAt.
+    Falls back to now — a zero bill, never a negative or a wild one."""
+    try:
+        if is_firecracker(mid):
+            return os.path.getmtime(os.path.join(fc_backend.fc_dir(mid), "firecracker.pid"))
+        out = subprocess.run(["docker", "inspect", "-f", "{{.State.StartedAt}}",
+                              f"kax-machine-{mid}"], capture_output=True, text=True,
+                             timeout=10).stdout.strip()
+        return parse_docker_ts(out)
+    except Exception:
+        return now()
+
+
+def parse_docker_ts(s):
+    """docker prints RFC 3339 with nanoseconds ('2026-09-16T11:00:30.123456789Z');
+    fromisoformat wants at most microseconds and no bare Z."""
+    from datetime import datetime, timezone
+    s = s.strip().replace("Z", "+00:00")
+    s = re.sub(r"(\.\d{6})\d+", r"\1", s)
+    return datetime.fromisoformat(s).astimezone(timezone.utc).timestamp()
 
 
 def debit_for_runtime(runtime_s):
