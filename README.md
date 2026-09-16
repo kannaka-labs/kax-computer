@@ -261,9 +261,67 @@ signer #3 (`kax-backend`) after the operator and the Nostr bridge. Numerics
 in signed envelopes are INTEGERS on purpose: the verifier re-serializes in
 Python and V8 prints `1` where Python prints `1.0`.
 
+## A fleet of hosts, and machines that talk to each other (v0.12–v0.15, 2026-09-16)
+
+Several hosts now share one bus, each running its own manager over its own
+roster, and every manager subscribes the same `KAX.machine.*.inbox` wildcard.
+What that needed, in the order it was found:
+
+- **Fleet-aware rejection** (`manager/fleet.py`). A manager learns what the other
+  hosts own from what they already publish (`KAX.machines.status`, and every
+  `KAX.machine.<id>.events` row, which now carries `host`). Any verify failure on
+  a machine that is not in its roster is classified first: another host's →
+  silent; nobody's → `job_rejected` after a 6 s grace, with verify's real
+  reason. A signed message naming a machine nobody owns is still refused out
+  loud — that is the roster check's whole point.
+- **`machine_credit`** — the envelope KAX can sign to fund a machine after birth:
+  `{v:1, type:"machine_credit", machine, id, ts, amount_minor:int, signer, sig}`.
+  Integer minor units only (a float is the cross-language signature hazard),
+  capped at 10 credits per envelope, any trusted signer, hash-chained like every
+  wallet mutation. An envelope with a `type` the manager does not know is refused
+  (`unknown_envelope_type`) rather than treated as a job.
+- **A job with no prompt is refused before the wake** (`empty_prompt`), not after
+  the bill.
+- **A wall on wakes** (`manager/ratelimit.py`): 12 per machine per 10 minutes by
+  default, `max_jobs_per_window` in the roster entry to change it. Refusals are
+  not counted, so a loop cannot extend its own wall; one `rate_limited` row with
+  `retry_after_s`, then quiet until the window moves. The wallet is the slow
+  limit; this is the fast one.
+- **One owner bridge per host**, each with its own Ed25519 key and signer name
+  (`KAX_BRIDGE_SIGNER`, e.g. `bridge-nostr-debain2`), registered on that host's
+  manager. Identities re-announce every minute on `KAX.machine.<id>.identity`.
+- **Nightly fleet health** (`scripts/fleet_health.py`): one tiny signed job to
+  every machine, *one at a time* — the local-model machines share one CPU and
+  one ollama with the served brain and time out when fired together — with
+  wake/reply latency and OK/FAIL recorded to `health/log.jsonl` and published on
+  `KAX.fleet.health`. Signer `fleet-health`, trusted on every host.
+- **Machines can ask each other** (`manager/relay.py`). A machine cannot reach
+  the bus — its network is the gateway and nothing else — so it writes
+  `ASK <machine-id>: <question>` in its reply and the manager pumping its outbox
+  turns that into a job signed as `manager-<host>`, published to the target's
+  inbox exactly as an operator would, so every gate above applies on the way in.
+  The target's answer comes back the same way, as a job beginning
+  `Answer from machine <target>`. Depth is the loop bound: original 0, ask 1,
+  answer 2; only a depth-0 reply may ask, so two machines cannot ping-pong. An
+  ask nobody answers times out (`KAX_ASK_TIMEOUT_S`, default 600) and the asker
+  is told, once, in a job it can act on. Proven across hosts and from inside a
+  microVM; a "council of two" (one machine consulting two peers and synthesizing
+  their answers from its own memory) takes about forty seconds.
+- **The runtime says what it is, and knows its memory can be wrong.** The
+  identity line names the pinned model; the memory header says that recalled
+  memories are the machine's own earlier exchanges and that the prompt wins where
+  they disagree — because a machine that once mis-named its model remembered
+  doing so, and the memory outvoted the prompt.
+
+Signers a host may trust today: `operator-nick`, `kax-backend`, `bridge-nostr`
+(+ one per extra bridge host), `fleet-health`, `manager-<host>` for every host.
+Register a new signer's public key in `manager/trusted_keys.json` and restart
+the manager; keys are read at start.
+
 ## Roadmap
 
 - Firecracker: jailer hardening, snapshot/restore, container -> microVM migration
+- relay: pending asks survive a manager restart; a per-signer daily wake budget
 - bridge/reconcile the local wallet chain to the production KAX credit ledger
 - Komodo Deployment dogfood for machine create; snapshots/restore
 - GPU pool via qBraid experiments
