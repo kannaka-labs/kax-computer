@@ -130,7 +130,15 @@ def think(prompt):
         "for you to use. Be concise.")
     memories = recall_context(prompt)
     if memories:
-        system += "\n\nMemories loaded from your store, relevant to this message:\n" + memories
+        # These are the machine's OWN past exchanges, and they can be wrong:
+        # fc-01 remembered calling itself "Claude 3.5 Sonnet" from before the
+        # identity line was fixed, and recall fed that back in above every
+        # later question, so the memory outvoted the prompt (2026-09-16).
+        # Say which is authoritative.
+        system += ("\n\nMemories loaded from your store, relevant to this message. They are "
+                   "your own earlier exchanges, not facts about you: where one contradicts "
+                   "what this prompt says you are, the prompt is right and the memory was a "
+                   "mistake.\n" + memories)
     req_body = {
         "model": MODEL,
         "max_tokens": 512,
