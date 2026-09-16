@@ -95,3 +95,15 @@ trusted keys only at start — restart `kax-manager`).
 - Budget 429 after overspend, model scoping 403, per-key spend tracking.
 - Hibernate: runtime exits 0 after `KAX_IDLE_SECS` idle; home persists;
   ledger gets `machine_hibernate{runtime_s}`.
+
+## Owner bridge on a second host
+
+Each host runs its own `kax-nostr-bridge` over its own `bindings.json`; a
+binding lives on the host that runs the machine. Every bridge signs wake
+envelopes with its own Ed25519 key and its own signer NAME — set
+`KAX_BRIDGE_SIGNER` in the unit (e.g. `bridge-nostr-debain2`) and register
+that key's public half under the same name in that host's
+`manager/trusted_keys.json`, then restart the manager (trusted keys are read
+at start). A second bridge signing as `bridge-nostr` with a different key
+fails `bad_signature` on every wake. Done on debain2 2026-09-16.
+

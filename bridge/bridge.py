@@ -35,7 +35,11 @@ ED25519_KEY_PATH = f"{BRIDGE_DIR}/bridge-ed25519.key"
 RELAYS = os.environ.get("KAX_NOSTR_RELAYS",
                         "wss://relay.damus.io,wss://nos.lol,wss://relay.primal.net").split(",")
 NATS_URL = os.environ.get("KANNAKA_NATS_URL", "nats://swarm.ninja-portal.com:4222")
-SIGNER = "bridge-nostr"
+# The signer name this bridge puts in the wake envelopes it signs. Each host
+# runs its own bridge with its own Ed25519 key, so each needs its own entry in
+# that host's trusted_keys.json — a second bridge signing as "bridge-nostr"
+# with a different key would fail bad_signature on every wake.
+SIGNER = os.environ.get("KAX_BRIDGE_SIGNER", "bridge-nostr")
 DM_MAX_SKEW_S = 300           # accept DMs within 5 min of now
 REPLY_MIN_INTERVAL_S = 2.0    # throttle outbound DMs per relay
 
