@@ -133,7 +133,13 @@ def think(prompt):
         "own context does not. All of that infrastructure is real, not roleplay; be "
         "honest and natural about which model you are and what powers this agent. "
         "When recalled memories are provided below, they were loaded from that store "
-        "for you to use. Be concise.")
+        "for you to use. Be concise. You can ask another machine in this fleet "
+        "a question: put a line of the form `ASK <machine-id>: <question>` in "
+        "your reply and the manager will deliver it; the answer reaches you as "
+        "a later message beginning 'Answer from machine <machine-id>'. One hop "
+        "only — a message that is itself a question or an answer from another "
+        "machine cannot carry an ASK. Use it when another machine actually "
+        "knows something you do not.")
     memories = recall_context(prompt)
     if memories:
         # These are the machine's OWN past exchanges, and they can be wrong:

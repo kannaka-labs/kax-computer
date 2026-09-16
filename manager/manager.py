@@ -33,11 +33,13 @@ try:
     from host_memory import HostMemoryAggregate
     from fleet import Fleet, GRACE_S
     from ratelimit import RateLimiter
+    import relay
     import fc_backend
 except ImportError:  # run as a package (tests) vs flat on the host (systemd)
     from manager.host_memory import HostMemoryAggregate
     from manager.fleet import Fleet, GRACE_S
     from manager.ratelimit import RateLimiter
+    from manager import relay
     from manager import fc_backend
 
 BASE = os.environ.get("KAX_BASE", "/srv/kax")
@@ -61,6 +63,17 @@ ACCEPT_MACHINE_CREATE = os.environ.get("KAX_ACCEPT_MACHINE_CREATE", "1") != "0"
 # grant inside `machine_create`: a signer that can top up without bound is a
 # signer whose compromise is unbounded. Ten credits is ~500 Sonnet jobs.
 MACHINE_CREDIT_MAX_MINOR = 10 * 1_000_000
+# This manager's own Ed25519 key, for the envelopes it signs on a machine's
+# behalf (machine-to-machine asks and their answers, relay.py). Named
+# `manager-<host>`; the public half must be in EVERY host's trusted_keys.json,
+# because an answer may have to cross hosts. Absent key = relaying disabled.
+MANAGER_SIGNER = f"manager-{HOST}"
+MANAGER_KEY_PATH = f"{BASE}/manager/manager-ed25519.key"
+try:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey as _EdPriv
+    MANAGER_PRIV = _EdPriv.from_private_bytes(bytes.fromhex(open(MANAGER_KEY_PATH).read().strip()))
+except Exception:
+    MANAGER_PRIV = None
 
 PRICING = {"runtime_credits_per_hour": 0.5, "credits_per_1k_tokens": 0.02}
 if os.path.exists(PRICING_PATH):
@@ -351,6 +364,7 @@ async def main():
     host_memory = HostMemoryAggregate(base=BASE)
     fleet = Fleet(HOST)
     wakes = RateLimiter()
+    jobs_meta = {}   # job id -> {depth, relay}; what a reply may spawn
 
     async def err_cb(e):
         print("[manager] nats error:", e, flush=True)
@@ -482,8 +496,34 @@ async def main():
         tmp = os.path.join(inbox, f".{jid}.tmp")
         json.dump(job, open(tmp, "w"))
         os.replace(tmp, os.path.join(inbox, f"{jid}.json"))
+        jobs_meta[jid] = relay.relay_meta_from_envelope(env)
         ledger("job_in", machine=mid, id=jid, signer=env["signer"], bytes=len(raw))
         wake(mid)
+
+    async def relay_followups(mid, result):
+        """Machine-to-machine (relay.py). Every follow-up is a SIGNED job on the
+        bus, so the target's manager applies every gate it applies to anyone."""
+        jid = str(result.get("id") or "")
+        meta = jobs_meta.pop(jid, None)
+        if MANAGER_PRIV is None:
+            return
+        reply = result.get("reply")
+        if isinstance(reply, str) and reply.startswith("[machine error]"):
+            return  # a failure is not an answer and may not ask
+        r = (meta or {}).get("relay")
+        if isinstance(r, dict) and r.get("kind") == "ask" and isinstance(r.get("from"), str):
+            env = relay.answer_envelope(MANAGER_SIGNER, MANAGER_PRIV, mid, r, reply)
+            await nc.publish(f"KAX.machine.{env['machine']}.inbox", json.dumps(env).encode())
+            ledger("relay_answer", machine=mid, to=env["machine"], ask_id=r.get("ask_id"))
+            print(f"[manager] {mid}: answer -> {env['machine']} ({r.get('ask_id')})", flush=True)
+        if relay.may_ask(relay.depth_of(meta)):
+            for ask in relay.extract_asks(reply, mid):
+                env = relay.ask_envelope(MANAGER_SIGNER, MANAGER_PRIV, mid, ask)
+                await nc.publish(f"KAX.machine.{env['machine']}.inbox", json.dumps(env).encode())
+                ledger("relay_ask", machine=mid, to=env["machine"], ask_id=env["id"])
+                print(f"[manager] {mid}: ask -> {env['machine']} ({env['id']})", flush=True)
+        await nc.flush()
+
 
     async def reject_unless_claimed(mid, raw, reason="unknown_machine"):
         await asyncio.sleep(GRACE_S)
@@ -579,6 +619,7 @@ async def main():
                             print(f"[manager] {mid} SUSPENDED (balance "
                                   f"{bal / MINOR:.4f})", flush=True)
                     print(f"[manager] {mid}: published result {d.get('id')}", flush=True)
+                    await relay_followups(mid, d)
                 except Exception as e:
                     print(f"[manager] {mid}: outbox pump failed for {path}: {e}", flush=True)
             running = is_running(mid)
