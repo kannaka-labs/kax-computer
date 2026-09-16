@@ -96,6 +96,35 @@ def test_pending_asks_answer_and_expire():
     assert relay.may_ask(relay.depth_of(relay.relay_meta_from_envelope(env))) is False
 
 
+
+
+def test_pending_asks_survive_a_restart():
+    import tempfile, os as _os
+    path = _os.path.join(tempfile.mkdtemp(), "pending.json")
+
+    class Clock:
+        t = 2_000_000.0
+
+        def __call__(self):
+            return self.t
+    clk = Clock()
+    p = relay.PendingAsks(now=clk, timeout_s=600, path=path)
+    p.add("k1", "fc-02", "fc-05")
+    p.add("k2", "fc-02", "ghost-zz")
+    p.answered("k1")
+    # "restart": a fresh instance from the same file
+    q = relay.PendingAsks(now=clk, timeout_s=600, path=path)
+    assert len(q) == 1 and q.answered("k1") is False, "answered asks stay closed across restart"
+    clk.t += 601
+    gone = q.expired()
+    assert [g["ask_id"] for g in gone] == ["k2"], "an ask opened before the restart still times out"
+    r = relay.PendingAsks(now=clk, timeout_s=600, path=path)
+    assert len(r) == 0, "the expiry was persisted too"
+    # a corrupt file is an empty set, not a crash
+    open(path, "w").write("{not json")
+    assert len(relay.PendingAsks(now=clk, path=path)) == 0
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

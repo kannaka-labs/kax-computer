@@ -117,17 +117,39 @@ class PendingAsks:
     restarts forgets them and the asker simply never hears back — fail open,
     documented, bounded by the rate wall. Keyed by ask_id."""
 
-    def __init__(self, now=time.time, timeout_s=ASK_TIMEOUT_S):
+    def __init__(self, now=time.time, timeout_s=ASK_TIMEOUT_S, path=None):
         self._now = now
         self.timeout_s = timeout_s
+        self.path = path     # JSON file; None = memory only
         self._open = {}      # ask_id -> {from, to, ts}
+        if path:
+            try:
+                data = json.load(open(path))
+                if isinstance(data, dict):
+                    self._open = {k: v for k, v in data.items()
+                                  if isinstance(v, dict) and isinstance(v.get("ts"), (int, float))}
+            except (OSError, ValueError):
+                self._open = {}
+
+    def _save(self):
+        if not self.path:
+            return
+        tmp = self.path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(self._open, f)
+        import os
+        os.replace(tmp, self.path)
 
     def add(self, ask_id, from_mid, to_mid):
         self._open[ask_id] = {"from": from_mid, "to": to_mid, "ts": self._now()}
+        self._save()
 
     def answered(self, ask_id):
         """True if it was open (and is now closed); False if unknown."""
-        return self._open.pop(ask_id, None) is not None
+        hit = self._open.pop(ask_id, None) is not None
+        if hit:
+            self._save()
+        return hit
 
     def expired(self):
         """Pop and return every open ask older than the timeout."""
@@ -135,6 +157,8 @@ class PendingAsks:
         gone = {k: v for k, v in self._open.items() if now - v["ts"] > self.timeout_s}
         for k in gone:
             del self._open[k]
+        if gone:
+            self._save()
         return [dict(v, ask_id=k) for k, v in gone.items()]
 
     def __len__(self):
