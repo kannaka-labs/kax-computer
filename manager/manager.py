@@ -145,6 +145,26 @@ class Roster:
 pending_events = []  # ledger rows awaiting NATS publish (drained by the main loop)
 
 
+def seed_jobs_served(path=None):
+    """Lifetime job_out count per machine, read once from the ledger at start.
+    The counter used to begin at zero on every manager start and the district
+    took that number as authoritative, so after a day of deploys (34 restarts
+    on skywave) every plaque said jobs served: 0 while the ledger held 87."""
+    counts = {}
+    try:
+        with open(path or LEDGER) as f:
+            for line in f:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if row.get("event") == "job_out" and row.get("machine"):
+                    counts[row["machine"]] = counts.get(row["machine"], 0) + 1
+    except FileNotFoundError:
+        pass
+    return counts
+
+
 def ledger(event, machine=None, **kw):
     # `host` on every row: several managers share one bus and one district
     # feed, and a row that does not say who wrote it is ambiguous the moment a
@@ -560,7 +580,7 @@ async def main():
     await nc.subscribe("KAX.machine.*.events", cb=on_event)
     ledger("manager_start", version="0.13", machines=sorted(roster.machines))
 
-    jobs_served = {}          # machine -> job_out count since manager start
+    jobs_served = seed_jobs_served()  # machine -> lifetime job_out count; live rows add to it
     last_snapshot = 0.0
 
     async def publish_events():
