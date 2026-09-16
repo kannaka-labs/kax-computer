@@ -107,6 +107,12 @@ async def ping(nc, mid):
         if body.get("id") != env["id"]:
             return
         res["reply_s"] = round(time.time() - t0, 1)
+        # The reply usually lands before the ledger's job_out row is mirrored,
+        # and we unsubscribe on reply — so take the count from the runtime's
+        # own usage block rather than waiting for the event.
+        usage = body.get("usage") or {}
+        if isinstance(usage, dict) and usage.get("total_tokens") is not None:
+            res["tokens"] = usage.get("total_tokens")
         reply = str(body.get("reply") or "")
         res["reply"] = reply[:160]
         res["ok"] = "OK" in reply.upper() and not reply.startswith("[machine error]")
