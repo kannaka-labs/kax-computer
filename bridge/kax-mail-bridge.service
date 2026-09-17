@@ -1,0 +1,17 @@
+[Unit]
+Description=KAX Mail Bridge (email to a machine -> signed job; reply -> email back)
+After=network-online.target kax-manager.service
+Wants=network-online.target
+
+[Service]
+User=nick
+WorkingDirectory=/srv/kax
+EnvironmentFile=/home/nick/.kannaka-nats.env
+# The signer is mail-bridge-<host>; the host name is derived from the hostname
+# (nick-debain1 -> skywave, nick-debain2 -> debain2). Set KAX_HOST to override.
+ExecStart=/home/nick/kax-venv/bin/python /srv/kax/bridge/mailbridge.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
