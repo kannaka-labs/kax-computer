@@ -180,6 +180,46 @@ class Roster:
 pending_events = []  # ledger rows awaiting NATS publish (drained by the main loop)
 
 
+# --- embedder probe -------------------------------------------------------
+# Since 2026-09-17 every store is encoded with ollama all-minilm: guests reach
+# it through the tenant relay (KAX_ENCODER_URL, 172.19.0.251), host services
+# through KANNAKA_ENCODER_URL. When either is down, a machine's kannaka fails
+# and the runtime thinks WITHOUT memory, silently — so the snapshot carries
+# the probe and the log says when it flips.
+EMBEDDER_URLS = {
+    "relay": os.environ.get("KAX_ENCODER_URL", "http://172.19.0.251:11434"),
+    "host": os.environ.get("KANNAKA_ENCODER_URL", ""),
+}
+_embedder_last = {}
+
+
+def _http_get(url, timeout):
+    import urllib.request
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        return r.status
+
+
+def embedder_probe(urls=None, opener=_http_get, timeout=3.0):
+    """{name: {"url", "ok", "ms"}} for each configured endpoint (GET /api/tags,
+    the cheapest ollama call). Prints one line per state change."""
+    out = {}
+    for name, url in (urls if urls is not None else EMBEDDER_URLS).items():
+        if not url:
+            continue
+        t0 = time.perf_counter()
+        try:
+            ok = opener(url.rstrip("/") + "/api/tags", timeout) == 200
+        except Exception:
+            ok = False
+        row = {"url": url, "ok": ok, "ms": round((time.perf_counter() - t0) * 1000)}
+        out[name] = row
+        if _embedder_last.get(name) != ok:
+            state = "UP" if ok else "DOWN — machines will think without memory until it is back"
+            print(f"[manager] embedder {name} ({url}) {state}", flush=True)
+            _embedder_last[name] = ok
+    return out
+
+
 def seed_jobs_served(path=None):
     """Lifetime job_out count per machine, read once from the ledger at start.
     The counter used to begin at zero on every manager start and the district
@@ -699,6 +739,10 @@ async def main():
             snap["host_memory"] = await _aio.to_thread(host_memory.refresh, running_by_mid)
         except Exception as e:
             print(f"[manager] host memory aggregate failed: {e}", flush=True)
+        try:
+            snap["embedder"] = await _aio.to_thread(embedder_probe)
+        except Exception as e:
+            print(f"[manager] embedder probe failed: {e}", flush=True)
         try:
             await nc.publish("KAX.machines.status", json.dumps(snap).encode())
             await nc.flush()
