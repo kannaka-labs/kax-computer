@@ -346,6 +346,16 @@ district could not tell either.
   not facts about the machine. Off by default for the Claude family
   (`KAX_COMMONS_FAMILIES=kannaka`); each fold is a `commons_fold` ledger row.
   Both spawns run off-loop so the NATS heartbeat never waits on a recall.
+- **Local brains run one at a time (`manager/gate.py`).** The open-weight
+  machines on a host share one CPU ollama; two thinking at once each take twice
+  as long, and three asked together turned 45 s replies into a 420 s timeout
+  billed as a dead machine. A job for a gated family (`KAX_GATED_FAMILIES`,
+  default `kannaka`) now waits in the manager for a free slot
+  (`KAX_LOCAL_BRAIN_CONCURRENCY`, default 1), is delivered and the machine woken
+  then, and the slot is released when the reply is pumped — or after
+  `KAX_LOCAL_BRAIN_GATE_TIMEOUT_S` (480) if nothing comes back. Queued, not
+  rejected: a `job_queued` ledger row says how many are ahead; `job_in` marks
+  actual delivery. The Claude family is never gated.
 - What this is not: the local brains still share one CPU ollama and answer one
   at a time. Kin awareness and the commons give three slow machines one shared
   past; the exchanges become the corpus for the next LoRA — that is how the
