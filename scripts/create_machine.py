@@ -30,6 +30,12 @@ RUNTIMES = ("runsc", "runc", "firecracker")
 GATEWAY_TENANT_IP = os.environ.get("KAX_GATEWAY_TENANT_IP", "172.19.0.250")
 NETWORK = os.environ.get("KAX_TENANT_NETWORK", "kax-tenants")  # --internal: no egress
 
+# Guests reach the host's ollama through the socat relay on the tenant network
+# (kax-tenants is a docker-internal network; 172.18.0.1 is unreachable from it).
+ENCODER_URL = os.environ.get("KAX_ENCODER_URL", "http://172.19.0.251:11434")
+ENCODER_MODEL = os.environ.get("KAX_ENCODER_MODEL", "all-minilm")
+ENCODER_DIM = os.environ.get("KAX_ENCODER_DIM", "384")
+
 KANNAKA_CONFIG = """# tenant kannaka config — LOCAL memory only, never the swarm
 [agent]
 id = "{mid}"
@@ -38,7 +44,21 @@ kind = "agent"
 
 [swarm]
 enabled = false
+
+# A fresh store would otherwise default to the hash encoder: on LongMemEval that
+# is hit@5 0.53 vs 0.93 with all-minilm (kannaka-bench, 2026-09-17). The fleet's
+# existing stores were re-encoded the same day; new ones start here.
+[encoder]
+kind = "ollama"
+base_url = "{encoder_url}"
+model = "{encoder_model}"
+dim = {encoder_dim}
 """
+
+
+def kannaka_config(mid, encoder_url=None, encoder_model=None, encoder_dim=None):
+    return KANNAKA_CONFIG.format(mid=mid, encoder_url=encoder_url or ENCODER_URL,
+                                 encoder_model=encoder_model or ENCODER_MODEL, encoder_dim=encoder_dim or ENCODER_DIM)
 
 
 def master_key():
@@ -97,8 +117,11 @@ def provision(
 
     for d in ("inbox/processed", "outbox/sent", "workspace", "memory", ".kannaka"):
         os.makedirs(os.path.join(home, d), exist_ok=True)
-    with open(os.path.join(home, ".kannaka", "config.toml"), "w") as f:
-        f.write(KANNAKA_CONFIG.format(mid=mid))
+    # kannaka reads <KANNAKA_DATA_DIR>/config.toml — the data dir is home/memory,
+    # so a config under home/.kannaka was never read (every machine created
+    # before 2026-09-17 ran on defaults). Write it where it is read.
+    with open(os.path.join(home, "memory", "config.toml"), "w") as f:
+        f.write(kannaka_config(mid))
 
     vkey = mint_key(mid, budget, rpm, tpm, model)
 
