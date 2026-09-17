@@ -36,26 +36,50 @@ def kannaka_cli(args, timeout=30):
         return ""
 
 
+RECALL_TOP_K = int(os.environ.get("KAX_RECALL_TOP_K", "5"))
+
+
+def when_label(age_hours, now=None):
+    """When a memory was recorded, from recall's age_hours, as an absolute UTC
+    stamp the model can compare ("2026-09-16 21:40Z"); 'undated' when unknown."""
+    if not isinstance(age_hours, (int, float)) or age_hours < 0:
+        return "undated"
+    t = (now if now is not None else time.time()) - float(age_hours) * 3600.0
+    return time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(t))
+
+
+def recall_lines(mems, now=None):
+    """Recalled memories as prompt lines: oldest first, each with when it was
+    recorded, undated ones last. The memory benchmark's answer stage
+    (kannaka-bench phase 2, 2026-09-17) lost half of its retrieval hits with
+    excerpts shown unordered and undated — the model picked the older of two
+    conflicting facts. Time order plus a latest-wins rule (see think()) is
+    what fixed it there; this is the same shape for the machines."""
+    rows = []
+    for m in mems:
+        c = (m.get("content") or "").strip()
+        if not c:
+            continue
+        if is_kannaka_brain(MODEL) and " | I replied:" in c:
+            # Her own earlier reply must never sit in context as text: the
+            # adapter copies it verbatim (fc-04 echoed one bad paragraph three
+            # times). The HRM keeps the full exchange; the prompt gets only
+            # what was asked, as a fact about the past.
+            c = "Earlier " + c.split(" | I replied:")[0].replace("I was asked:", "I was asked about:")
+        age = m.get("age_hours")
+        age = float(age) if isinstance(age, (int, float)) and age >= 0 else None
+        rows.append((age, c))
+    rows.sort(key=lambda r: (r[0] is None, -(r[0] or 0.0)))
+    return [f"- [{when_label(age, now)}] {c}" for age, c in rows]
+
+
 def recall_context(prompt):
-    out = kannaka_cli(["recall", prompt[:400], "--top-k", "3"])
+    out = kannaka_cli(["recall", prompt[:400], "--top-k", str(RECALL_TOP_K)])
     for line in reversed(out.strip().splitlines()):
         line = line.strip()
         if line.startswith("["):
             try:
-                mems = json.loads(line)
-                lines = []
-                for m in mems:
-                    c = (m.get("content") or "").strip()
-                    if not c:
-                        continue
-                    if is_kannaka_brain() and " | I replied:" in c:
-                        # Her own earlier reply must never sit in context as text: the
-                        # adapter copies it verbatim (fc-04 echoed one bad paragraph three
-                        # times). The HRM keeps the full exchange; the prompt gets only
-                        # what was asked, as a fact about the past.
-                        c = "Earlier " + c.split(" | I replied:")[0].replace("I was asked:", "I was asked about:")
-                    lines.append(f"- {c}")
-                return "\n".join(lines)
+                return "\n".join(recall_lines(json.loads(line)))
             except Exception:
                 return ""
     return ""
@@ -223,10 +247,11 @@ def think(prompt, peers=(), commons=()):
         # identity line was fixed, and recall fed that back in above every
         # later question, so the memory outvoted the prompt (2026-09-16).
         # Say which is authoritative.
-        system += ("\n\nMemories loaded from your store, relevant to this message. They are "
-                   "your own earlier exchanges, not facts about you: where one contradicts "
-                   "what this prompt says you are, the prompt is right and the memory was a "
-                   "mistake.\n" + memories)
+        system += ("\n\nMemories loaded from your store, relevant to this message, oldest first, "
+                   "each with when it was recorded. They are your own earlier exchanges, not "
+                   "facts about you: where one contradicts what this prompt says you are, the "
+                   "prompt is right and the memory was a mistake. Where two memories disagree "
+                   "with each other, the more recent one is current.\n" + memories)
     note = peers_note(peers)
     if note:
         system += "\n\n" + own_model_note() + note
