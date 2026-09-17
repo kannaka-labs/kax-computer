@@ -31,14 +31,16 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 try:
     from host_memory import HostMemoryAggregate
-    from commons import Commons
+    from commons import Commons, brain_family
+    from gate import FamilyGate
     from fleet import Fleet, GRACE_S
     from ratelimit import RateLimiter
     import relay
     import fc_backend
 except ImportError:  # run as a package (tests) vs flat on the host (systemd)
     from manager.host_memory import HostMemoryAggregate
-    from manager.commons import Commons
+    from manager.commons import Commons, brain_family
+    from manager.gate import FamilyGate
     from manager.fleet import Fleet, GRACE_S
     from manager.ratelimit import RateLimiter
     from manager import relay
@@ -416,6 +418,13 @@ async def main():
     wallets = Wallets()
     host_memory = HostMemoryAggregate(base=BASE)
     commons = Commons(base=BASE, log=lambda m: print(f"[manager] {m}", flush=True))
+    # Open-weight brains share one CPU ollama per host: their jobs go one at a
+    # time (gate.py). GATED_FAMILIES="" turns it off; the Claude family is
+    # never gated — its gateway is remote and parallel.
+    GATED_FAMILIES = tuple(f for f in os.environ.get("KAX_GATED_FAMILIES", "kannaka").split(",") if f)
+    gate = FamilyGate(limit=int(os.environ.get("KAX_LOCAL_BRAIN_CONCURRENCY", "1")),
+                      timeout_s=int(os.environ.get("KAX_LOCAL_BRAIN_GATE_TIMEOUT_S", "480")),
+                      log=lambda m: print(f"[manager] {m}", flush=True))
     fleet = Fleet(HOST)
     wakes = RateLimiter()
     jobs_meta = {}   # job id -> {depth, relay}; what a reply may spawn
@@ -560,6 +569,16 @@ async def main():
         if commons.enabled(brain):
             # Off-loop: a kannaka spawn must not stall the inbox subscription.
             job["commons"] = await asyncio.to_thread(commons.recall, mid, brain, job["prompt"])
+        if brain_family(brain) in GATED_FAMILIES:
+            # Queued, not rejected: every gate above said yes. Delivery (and
+            # the wake) happen when the family has a free slot; off the
+            # subscription callback so other machines' traffic keeps flowing.
+            asyncio.create_task(deliver_gated(mid, jid, job, env, raw))
+        else:
+            deliver(mid, jid, job, env, raw)
+
+    def deliver(mid, jid, job, env, raw):
+        """Drop the job in the machine's inbox and wake it."""
         inbox = os.path.join(home_of(mid), "inbox")
         os.makedirs(inbox, exist_ok=True)
         tmp = os.path.join(inbox, f".{jid}.tmp")
@@ -573,6 +592,20 @@ async def main():
             pending.answered(str(r_in.get("ask_id", "")))  # the asker heard back
         ledger("job_in", machine=mid, id=jid, signer=env["signer"], bytes=len(raw))
         wake(mid)
+
+    async def deliver_gated(mid, jid, job, env, raw):
+        ahead = gate.ahead()
+        if ahead:
+            ledger("job_queued", machine=mid, id=jid, ahead=ahead)
+            print(f"[manager] {mid}: job {jid} queued behind {ahead} (local brains run one at a time)", flush=True)
+        waited = await gate.acquire(jid, mid)
+        if waited:
+            print(f"[manager] {mid}: job {jid} starts after {waited:.0f}s in the queue", flush=True)
+        try:
+            deliver(mid, jid, job, env, raw)
+        except Exception as e:
+            gate.release(jid)
+            print(f"[manager] {mid}: gated delivery failed for {jid}: {e}", flush=True)
 
     async def relay_followups(mid, result):
         """Machine-to-machine (relay.py). Every follow-up is a SIGNED job on the
@@ -686,6 +719,7 @@ async def main():
                     d = json.loads(payload)
                     tokens = (d.get("usage") or {}).get("total_tokens") or 0
                     ledger("job_out", machine=mid, id=d.get("id"), tokens=tokens)
+                    gate.release(str(d.get("id") or ""))   # a no-op for ungated jobs
                     if tokens:
                         bal = wallets.apply(mid, debit_for_tokens(tokens), "tokens",
                                             job_id=d.get("id"), tokens=tokens)
