@@ -361,6 +361,28 @@ district could not tell either.
   past; the exchanges become the corpus for the next LoRA — that is how the
   family grows in weight, across days rather than per message.
 
+## Mail: email a machine, and it writes back (v0.16, 2026-09-17)
+
+Every machine has a mailbox, `<machine>@ninja-portal.com`, on the fleet's own
+mail server (Stalwart on ExMachina; ADR-0062 in kannaka-memory). The mail
+host's membrane publishes each message that lands there as one JetStream event,
+`KANNAKA.mail.<machine>.inbound` on `KANNAKA_MAIL_V2`, verdict first and body
+last (`from_authenticated`, `untrusted: true`, `+tag`). `bridge/mailbridge.py`,
+one per host, runs a durable pull consumer per rostered machine that has a
+credential in `/srv/kax/mail/<machine>.env`, turns each message into a signed
+job (signer `mail-bridge-<host>`, registered in `trusted_keys.json`), and when
+the reply comes out of the outbox sends it back to the sender by email from the
+machine's own address, threaded onto the original, `Auto-Submitted: auto-replied`.
+
+`bridge/mail_core.py` decides before any wake is paid: bounces and robots
+(auto-submitted, bulk/list precedence) are dropped; a message from our own
+fleet's addresses is delivered but never auto-answered (two auto-repliers
+ping-pong forever); one message per sender per minute per machine; the body is
+shown to the machine framed as untrusted text with the sender's authentication
+verdict printed above it. Delivery beyond ninja-portal.com waits on the relay
+provider — until then the mail server queues and bounces, and the membrane
+marks the bounce, which the bridge drops.
+
 ## Roadmap
 
 - Firecracker: jailer hardening, snapshot/restore, container -> microVM migration
