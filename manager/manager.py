@@ -37,6 +37,7 @@ try:
     from ratelimit import RateLimiter
     import relay
     import fc_backend
+    import qos_backend
 except ImportError:  # run as a package (tests) vs flat on the host (systemd)
     from manager.host_memory import HostMemoryAggregate
     from manager.commons import Commons, brain_family
@@ -45,6 +46,7 @@ except ImportError:  # run as a package (tests) vs flat on the host (systemd)
     from manager.ratelimit import RateLimiter
     from manager import relay
     from manager import fc_backend
+    from manager import qos_backend
 
 BASE = os.environ.get("KAX_BASE", "/srv/kax")
 ROSTER_PATH = f"{BASE}/manager/roster.json"
@@ -133,10 +135,20 @@ def machine_brain(mid):
 # "slot": n, ...} for microVMs) — the runtime dispatch key
 entries = {}
 fc = fc_backend.FirecrackerBackend(log=lambda m: print(f"[manager] {m}", flush=True))
+qos = qos_backend.QuantumOSBackend(log=lambda m: print(f"[manager] {m}", flush=True))
 
 
 def is_firecracker(mid):
     return fc_backend.is_firecracker(entries.get(mid))
+
+
+def is_quantumos(mid):
+    return qos_backend.is_quantumos(entries.get(mid))
+
+
+def qos_name(mid):
+    """The qos instance a machine id maps to (defaults to the id)."""
+    return qos_backend.instance_of(mid, entries.get(mid))
 
 
 class Roster:
@@ -166,7 +178,8 @@ class Roster:
                 self.machines[mid] = {"was_running": running,
                                       "run_started": started_at(mid) if running else None}
                 os.makedirs(os.path.join(home_of(mid), "outbox", "sent"), exist_ok=True)
-                kind = "microvm" if is_firecracker(mid) else "container"
+                kind = ("quantumos" if is_quantumos(mid)
+                        else "microvm" if is_firecracker(mid) else "container")
                 print(f"[manager] roster: watching {mid} ({kind})", flush=True)
                 if is_firecracker(mid) and self.machines[mid]["was_running"]:
                     fc.ensure_shim(mid)  # adopt a VM that outlived a manager restart
@@ -316,6 +329,8 @@ def started_at(mid, now=time.time):
     firecracker pidfile is written at spawn, and docker records StartedAt.
     Falls back to now — a zero bill, never a negative or a wild one."""
     try:
+        if is_quantumos(mid):
+            return qos.started_at(qos_name(mid))
         if is_firecracker(mid):
             return os.path.getmtime(os.path.join(fc_backend.fc_dir(mid), "firecracker.pid"))
         out = subprocess.run(["docker", "inspect", "-f", "{{.State.StartedAt}}",
@@ -425,6 +440,8 @@ def container_running(mid):
 def is_running(mid):
     """Running == the sandbox process exists: a started container, or a live
     firecracker process. Both hibernate by exiting."""
+    if is_quantumos(mid):
+        return qos.running(qos_name(mid))
     if is_firecracker(mid):
         return fc.running(mid)
     return container_running(mid)
@@ -434,6 +451,11 @@ def wake(mid):
     if is_running(mid):
         if is_firecracker(mid):
             fc.ensure_shim(mid)
+        return
+    if is_quantumos(mid):
+        qos.start(qos_name(mid))
+        ledger("wake", machine=mid)
+        print(f"[manager] woke quantumos {qos_name(mid)}", flush=True)
         return
     if is_firecracker(mid):
         fc.start(mid)
@@ -446,7 +468,9 @@ def wake(mid):
 
 
 def suspend(mid):
-    if is_firecracker(mid):
+    if is_quantumos(mid):
+        qos.stop(qos_name(mid))
+    elif is_firecracker(mid):
         fc.stop(mid)
     else:
         subprocess.run(["docker", "stop", container_of(mid)], capture_output=True)
@@ -618,7 +642,21 @@ async def main():
             deliver(mid, jid, job, env, raw)
 
     def deliver(mid, jid, job, env, raw):
-        """Drop the job in the machine's inbox and wake it."""
+        """Drop the job in the machine's inbox and wake it.
+
+        QuantumOS is the exception: there is no agent inside to read an
+        inbox, so the manager wakes the guest, drives qsh itself, and
+        writes the reply straight to outbox — from which the ordinary
+        pump returns it. Everything downstream is unchanged.
+        """
+        if is_quantumos(mid):
+            jobs_meta[jid] = relay.relay_meta_from_envelope(env)
+            jobs_meta[jid]["prompt"] = job["prompt"]
+            jobs_meta[jid]["signer"] = env["signer"]
+            ledger("job_in", machine=mid, id=jid, signer=env["signer"], bytes=len(raw))
+            wake(mid)
+            qos.deliver(mid, qos_name(mid), jid, job, home_of(mid))
+            return
         inbox = os.path.join(home_of(mid), "inbox")
         os.makedirs(inbox, exist_ok=True)
         tmp = os.path.join(inbox, f".{jid}.tmp")

@@ -1,10 +1,18 @@
 # QuantumOS microVMs on the KAX host
 
 Two QuantumOS instances run on debain2 as Firecracker microVMs (2026-09-06), booted
-through the PVH entry added in flaukowski/QuantumOS PR #234. They are not KAX
-machines yet: no vsock, no virtio, so the manager's mailbox cannot reach them. What
-they have is a serial console, and `scripts/qos/qos_serial.py` turns that into a
-Unix socket per instance.
+through the PVH entry added in flaukowski/QuantumOS PR #234. They still have no vsock
+and no virtio, so the manager's mailbox cannot reach them. What they have is a serial
+console, and `scripts/qos/qos_serial.py` turns that into a Unix socket per instance.
+
+**They ARE KAX machines now** (`manager/qos_backend.py`): the `quantumos` runtime kind
+drives that socket directly. Because there is no agent inside the guest to read an
+inbox, the manager does the round trip itself — one qsh line in, bytes to the next
+prompt out — and writes the reply into the machine's `outbox`, from which the ordinary
+pump returns it to NATS. From `outbox` onward a QuantumOS machine is indistinguishable
+from a container, which is why nothing downstream needed to change.
+
+Roster entry: `"<id>": {"runtime": "quantumos", "instance": "qos-01"}`.
 
 ```
 /srv/qos/kernel.elf         ELF64 kernel with the PVH note (build/x86_64/kernel.elf)
@@ -39,9 +47,10 @@ instances. Commands are serialised per instance (one prompt per console); a line
 
 ## Where this goes
 
-- A `quantumos` runtime kind in the manager: jobs become qsh lines over the socket,
-  results are the bytes up to the next prompt. The field (`imprint`/`recall`) is a
-  second, phase-preserving memory backend for the HRM-native inference experiments
-  (kannaka-grid spec, sub-project 7).
+- ~~A `quantumos` runtime kind in the manager~~ — **done**, see above. The field
+  (`imprint`/`recall`) as a second, phase-preserving memory backend for the HRM-native
+  inference experiments (kannaka-grid spec, sub-project 7) is the next step on top of it.
 - Networking/storage inside Firecracker need virtio-mmio drivers in QuantumOS (it has
-  rtl8139 and ATA, both PCI/legacy, which Firecracker does not emulate).
+  rtl8139 and ATA, both PCI/legacy, which Firecracker does not emulate). A driver is
+  proposed in kannaka-labs/QuantumOS#237 on top of the netdev seam in #236; until it is
+  verified, the serial console remains the only way in, which is what this backend uses.
