@@ -11,12 +11,25 @@ import json
 import os
 import subprocess
 import time
+import urllib.error
 import urllib.request
 
 HOME = os.environ.get("KAX_HOME", "/home/kax")
 GATEWAY = os.environ["KAX_GATEWAY"].rstrip("/")
 API_KEY = os.environ["KAX_API_KEY"]
 MODEL = os.environ.get("KAX_MODEL", "agent-brain")
+# A machine whose brain is not a model: KAX_BRAIN=scada answers from a
+# 0xSCADA edge instance (KAX_SCADA_URL, KAX_SCADA_API_KEY) and never calls
+# the gateway. It is the third desk in 0xSCADA Engineering (Agent-Kax Run 2):
+# an actual node with a wallet, a meter and a hibernate cycle.
+BRAIN = os.environ.get("KAX_BRAIN", "").strip().lower()
+SCADA_URL = os.environ.get("KAX_SCADA_URL", "http://scada-edge:5000").rstrip("/")
+SCADA_KEY = os.environ.get("KAX_SCADA_API_KEY", "")
+SCADA_VERBS = {
+    "health": "/api/health", "sites": "/api/sites", "events": "/api/events?limit=5",
+    "assets": "/api/assets", "alarms": "/api/alarms", "nodes": "/api/nodes",
+    "chain": "/api/blockchain/status",
+}
 AGENT = os.environ.get("KAX_AGENT_ID", "agent001")
 IDLE_SECS = int(os.environ.get("KAX_IDLE_SECS", "600"))
 
@@ -287,6 +300,69 @@ def think(prompt, peers=(), commons=()):
     return (content or ""), d.get("usage", {})
 
 
+def said_text(prompt):
+    """The words a person said, out of a district or desk prompt: the text
+    between the first `: "` and the last `"`. A bare prompt (an operator job)
+    is taken whole."""
+    i = prompt.find(': "')
+    j = prompt.rfind('"')
+    return prompt[i + 3:j].strip() if 0 <= i < j else prompt.strip()
+
+
+def scada_get(path):
+    req = urllib.request.Request(SCADA_URL + path, headers={"User-Agent": f"kax-machine/{AGENT}"})
+    if SCADA_KEY and not path.startswith("/api/health"):
+        req.add_header("X-API-Key", SCADA_KEY)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return r.status, r.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode("utf-8", "replace")[:200]
+    except Exception as e:  # noqa: BLE001 - the edge being down is an answer, not a crash
+        return 0, str(e)
+
+
+def scada_summary(verb, body):
+    """One room line (under 240 chars) from the edge's JSON."""
+    try:
+        d = json.loads(body)
+    except Exception:
+        return " ".join(body.split())[:240]
+    if verb == "health" and isinstance(d, dict):
+        c = d.get("components") or {}
+        db = c.get("database") or {}
+        lat = f" {db.get('latencyMs')}ms" if db.get("latencyMs") is not None else ""
+        return (f"{d.get('status', '?')} · up {int(float(d.get('uptime', 0)))}s · db {db.get('status', '?')}{lat}"
+                f" · chain {(c.get('blockchain') or {}).get('status', '?')} · v{d.get('version', '?')}")
+    if verb == "events" and isinstance(d, dict):
+        rows = d.get("data") or []
+        names = [str(r.get("eventType") or r.get("type") or r.get("id") or "?")[:30] for r in rows[:4] if isinstance(r, dict)]
+        return f"{d.get('total', len(rows))} event(s); latest: " + ", ".join(names) if rows else "no events"
+    if isinstance(d, list):
+        names = [str(r.get("name") or r.get("id") or "?")[:28] for r in d[:6] if isinstance(r, dict)]
+        return f"{len(d)} {verb}: " + ", ".join(names) if d else f"no {verb}"
+    return " ".join(json.dumps(d).split())[:240]
+
+
+def think_scada(prompt):
+    """The scada brain: the said text's first word is a verb on the edge.
+    Read-only by construction (GETs only); unknown words get the verb list.
+    Returns (reply, usage) like think(), with an empty usage: no tokens."""
+    words = said_text(prompt).lstrip(">@ ").split()
+    verb = words[0].lower() if words else "help"
+    if verb.startswith(AGENT.lower()):  # "scada-node health" — addressed by name
+        words = words[1:]
+        verb = words[0].lower() if words else "help"
+    if verb not in SCADA_VERBS:
+        return "I am the 0xSCADA node at this desk. Verbs: " + " ".join(sorted(SCADA_VERBS)) + ".", {}
+    status, body = scada_get(SCADA_VERBS[verb])
+    if status == 0:
+        return f"the edge at {SCADA_URL} is unreachable from my desk ({body[:80]})", {}
+    if status != 200:
+        return f"the edge answered {status}: {' '.join(body.split())[:120]}", {}
+    return f"{verb}: {scada_summary(verb, body)}", {}
+
+
 def outbox_record(jid, reply, usage, elapsed_s=None, error=None, model=MODEL, agent=AGENT):
     """The one shape of an outbox result. `model` is the provenance line the
     corpus exporter reads (kannaka-memory tools/corpus: generated_by =
@@ -311,9 +387,12 @@ def main():
                 job = json.load(open(path))
                 jid = job.get("id") or os.path.basename(path)[:-5]
                 t0 = time.time()
-                reply, usage = think(job.get("prompt", ""), job.get("peers") or (),
-                                     job.get("commons") or ())
-                remember(job.get("prompt", ""), reply)
+                if BRAIN == "scada":
+                    reply, usage = think_scada(job.get("prompt", ""))
+                else:
+                    reply, usage = think(job.get("prompt", ""), job.get("peers") or (),
+                                         job.get("commons") or ())
+                    remember(job.get("prompt", ""), reply)
                 out = outbox_record(jid, reply, usage, elapsed_s=round(time.time() - t0, 2))
                 tmp = os.path.join(OUTBOX, f".{jid}.tmp")
                 json.dump(out, open(tmp, "w"))
