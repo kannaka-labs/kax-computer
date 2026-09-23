@@ -35,6 +35,9 @@ NETWORK = os.environ.get("KAX_TENANT_NETWORK", "kax-tenants")  # --internal: no 
 ENCODER_URL = os.environ.get("KAX_ENCODER_URL", "http://172.19.0.251:11434")
 ENCODER_MODEL = os.environ.get("KAX_ENCODER_MODEL", "all-minilm")
 ENCODER_DIM = os.environ.get("KAX_ENCODER_DIM", "384")
+# The 0xSCADA edge, when a machine's brain is "scada": pinned on the tenant
+# network like the gateway (.250) and the encoder (.251). docs/RUN2-scada-desk.md.
+SCADA_TENANT_IP = os.environ.get("KAX_SCADA_TENANT_IP", "172.19.0.252")
 
 KANNAKA_CONFIG = """# tenant kannaka config — LOCAL memory only, never the swarm
 [agent]
@@ -91,6 +94,10 @@ def provision(
     cpus="1",
     memory="1g",
     runtime=None,
+    brain=None,
+    desk=None,
+    scada_url=None,
+    scada_key=None,
 ):
     """Create one machine: mint its budgeted virtual key, build the container
     (or firecracker microVM) on the tenant network, write its kannaka config,
@@ -169,10 +176,23 @@ def provision(
            "-e", f"KAX_AGENT_ID={mid}",
            "-e", f"KAX_IDLE_SECS={idle}",
            "-e", f"KAX_SANDBOX={'gVisor-sandboxed container' if runtime == 'runsc' else 'Linux container'}",
-           IMAGE, "python", "/runtime.py"]
+           ]
+    if brain:
+        # A brain that is not a model (runtime.py KAX_BRAIN). For "scada" the
+        # edge lives on the tenant network at a pinned IP, like the gateway,
+        # reached by name via /etc/hosts since gVisor has no embedded DNS.
+        cmd += ["-e", f"KAX_BRAIN={brain}"]
+        if brain == "scada":
+            cmd += ["--add-host", f"scada-edge:{SCADA_TENANT_IP}",
+                    "-e", f"KAX_SCADA_URL={scada_url or 'http://scada-edge:5000'}"]
+            if scada_key:
+                cmd += ["-e", f"KAX_SCADA_API_KEY={scada_key}"]
+    cmd += [IMAGE, "python", "/runtime.py"]
     subprocess.run(cmd, check=True, capture_output=True)
 
-    roster[mid] = {}
+    # The roster entry is what the manager announces about this machine that
+    # its env does not say: a desk is a room in the city (Agent-Kax Run 2).
+    roster[mid] = {"desk": desk} if desk else {}
     tmp = ROSTER_PATH + ".tmp"
     json.dump(roster, open(tmp, "w"), indent=1)
     os.replace(tmp, ROSTER_PATH)
@@ -201,9 +221,17 @@ def main():
     p.add_argument("--memory", default="1g")
     p.add_argument("--runtime", choices=RUNTIMES, default=SANDBOX_RUNTIME,
                    help="runsc (gVisor container, default) | runc | firecracker (microVM)")
+    p.add_argument("--brain", default=None, choices=("scada",),
+                   help="a brain that is not a model: scada = answer from a 0xSCADA edge (no gateway calls)")
+    p.add_argument("--desk", default=None,
+                   help="a city room id the machine has a desk in (e.g. scada); announced in the fleet snapshot")
+    p.add_argument("--scada-url", default=None, help="edge URL as seen from the tenant network (default http://scada-edge:5000)")
+    p.add_argument("--scada-key-file", default=None, help="file holding a read-scoped 0xSCADA API key")
     a = p.parse_args()
+    scada_key = open(a.scada_key_file).read().strip() if a.scada_key_file else None
     try:
-        vkey = provision(a.id, a.budget, a.rpm, a.tpm, a.model, a.idle, a.cpus, a.memory, a.runtime)
+        vkey = provision(a.id, a.budget, a.rpm, a.tpm, a.model, a.idle, a.cpus, a.memory, a.runtime,
+                         brain=a.brain, desk=a.desk, scada_url=a.scada_url, scada_key=scada_key)
     except (ValueError, RuntimeError) as e:
         sys.exit(str(e))
     print(f"machine {a.id} created (hibernated)")

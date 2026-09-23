@@ -104,10 +104,27 @@ brains = {}   # machine id -> KAX_MODEL; a model changes only by recreating the 
 
 
 def parse_env_model(text):
+    """The brain a machine's env declares: KAX_BRAIN when set (a brain that is
+    not a model, e.g. "scada"), else KAX_MODEL. The snapshot's `brain` is what
+    the district plaque shows, and a node's plaque should say what it is."""
+    model = None
     for line in (text or "").splitlines():
-        if line.startswith("KAX_MODEL="):
-            return line.split("=", 1)[1].strip().strip('"') or None
-    return None
+        if line.startswith("KAX_BRAIN="):
+            b = line.split("=", 1)[1].strip().strip('"')
+            if b:
+                return b
+        elif line.startswith("KAX_MODEL="):
+            model = line.split("=", 1)[1].strip().strip('"') or None
+    return model
+
+
+def machine_desk(mid):
+    """The room this machine has a desk in, from its roster entry
+    ({"desk": "scada"}), or None. Announced in the fleet snapshot; the city
+    (Agent-Kax) lets a machine with a desk hear that room and answer there."""
+    e = entries.get(mid) or {}
+    d = e.get("desk") if isinstance(e, dict) else None
+    return d if isinstance(d, str) and d else None
 
 
 def machine_brain(mid):
@@ -767,6 +784,7 @@ async def main():
                 "balance_minor": wallets.balance(m),
                 "jobs_served": jobs_served.get(m, 0),
                 "brain": machine_brain(m),
+                "desk": machine_desk(m),
             }
         # The host's memory is the aggregate of its machines' (counts, never
         # contents). Internally rate-limited; between refreshes it serves its
