@@ -32,8 +32,8 @@ BASE = os.environ.get("KAX_BASE", "/srv/kax")
 BRIDGE_DIR = f"{BASE}/bridge"
 BINDINGS_PATH = f"{BRIDGE_DIR}/bindings.json"
 ED25519_KEY_PATH = f"{BRIDGE_DIR}/bridge-ed25519.key"
-RELAYS = os.environ.get("KAX_NOSTR_RELAYS",
-                        "wss://relay.damus.io,wss://nos.lol,wss://relay.primal.net").split(",")
+RELAYS = [u.strip() for u in os.environ.get(
+    "KAX_NOSTR_RELAYS", "wss://relay.damus.io,wss://nos.lol,wss://relay.primal.net").split(",") if u.strip()]
 NATS_URL = os.environ.get("KANNAKA_NATS_URL", "nats://swarm.ninja-portal.com:4222")
 # The signer name this bridge puts in the wake envelopes it signs. Each host
 # runs its own bridge with its own Ed25519 key, so each needs its own entry in
@@ -72,6 +72,26 @@ class Bindings:
 
     def all_machine_pubs(self):
         return list(self.machine_pub.values())
+
+
+def identity_payload(machine, pubkey, relays=None):
+    """What `.identity` says: the machine's public key AND how to reach it.
+
+    The key alone was not an address. An owner who had only the key sent a
+    NIP-59 gift wrap to relay.ninja-portal.com, which refused it (that relay
+    takes sealed mail only for the constellation's own keys, correctly), and
+    the path was reported as broken end to end (Agent-Kax#664). The bridge
+    reads neither that envelope nor (by default) that relay: it watches the relays below, for kind-4 NIP-04 DMs,
+    from the bound owner only. So the announcement names the envelope and the
+    relays, taken from the same RELAYS list the readers subscribe to, so the
+    two cannot disagree."""
+    return {
+        "machine": machine,
+        "nostr_pubkey": pubkey,
+        "dm": {"kind": 4, "encryption": "nip04",
+               "relays": list(RELAYS if relays is None else relays),
+               "accepts": "bound_owner_only"},
+    }
 
 
 def ed_sign_wake(ed_priv, machine, prompt):
@@ -226,7 +246,7 @@ async def main():
                     if force or last.get(mid) != pub:
                         await nc.publish(
                             f"KAX.machine.{mid}.identity",
-                            json.dumps({"machine": mid, "nostr_pubkey": pub}).encode())
+                            json.dumps(identity_payload(mid, pub)).encode())
                         last[mid] = pub
                         sent += 1
                 await nc.flush()

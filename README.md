@@ -251,7 +251,17 @@ fleet snapshot (running / balance_minor / jobs_served) to
 Compute District without event replay. The Nostr bridge announces each
 machine's PUBLIC key on `KAX.machine.<id>.identity` (re-sent every 60s —
 plain subjects are not retained, so change-only announcements are invisible
-to anything that reconnected).
+to anything that reconnected), together with how to reach it:
+
+```
+{"machine": "<id>", "nostr_pubkey": "<hex>",
+ "dm": {"kind": 4, "encryption": "nip04", "relays": [<KAX_NOSTR_RELAYS>], "accepts": "bound_owner_only"}}
+```
+
+`dm.relays` is the list the bridge actually subscribes to, for kind 4 only.
+A NIP-59 gift wrap never reaches a machine. relay.ninja-portal.com is not on
+the default list, and it refuses sealed mail addressed to machine keys anyway:
+it accepts sealed mail only for the constellation's own keys (Agent-Kax#664).
 
 `machine_create` is the one envelope type allowed to name a machine that does
 not exist yet: any trusted signer can provision remotely
