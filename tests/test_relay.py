@@ -65,9 +65,12 @@ def test_envelopes_sign_and_route():
     assert ans["machine"] == "spacechild-t1", "the answer goes back to the asker"
     assert ans["prompt"].startswith(f"Answer from machine agent001 to your question ({ask['id']}): Yes, awake.")
     assert ans["relay"]["depth"] == 2 and ans["relay"]["kind"] == "answer"
-    # a huge reply is truncated, not refused
+    # a huge reply is truncated, not refused — and the truncation is visible
     big = relay.answer_envelope("s", priv, "agent001", ask["relay"], "x" * 10000)
     assert len(big["prompt"]) < 4200
+    assert big["prompt"].endswith(" [answer clipped at 4000 of 10000 chars]"), big["prompt"][-60:]
+    exact = relay.answer_envelope("s", priv, "agent001", ask["relay"], "y" * 4000)
+    assert exact["prompt"].endswith("y" * 4000) and "clipped" not in exact["prompt"]
 
 
 
