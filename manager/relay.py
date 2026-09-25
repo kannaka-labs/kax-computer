@@ -79,10 +79,14 @@ def answer_envelope(signer, priv, target_mid, relay, reply):
     """The signed job the asker receives once the target has answered.
     `relay` is the ask envelope's relay block, kept in the job meta."""
     text = reply if isinstance(reply, str) else json.dumps(reply)
+    if len(text) > MAX_ANSWER_CHARS:
+        # Clipped, and says so: an answer that did not arrive whole must not
+        # read as whole to the machine that asked (Agent-Kax#671).
+        text = f"{text[:MAX_ANSWER_CHARS]} [answer clipped at {MAX_ANSWER_CHARS} of {len(text)} chars]"
     env = {
         "v": 1, "machine": relay["from"], "id": str(uuid.uuid4()), "ts": int(time.time()),
         "prompt": (f"Answer from machine {target_mid} to your question ({relay['ask_id']}): "
-                   f"{text[:MAX_ANSWER_CHARS]}"),
+                   f"{text}"),
         "signer": signer,
         "relay": {"kind": "answer", "from": target_mid, "ask_id": relay["ask_id"], "depth": 2},
     }

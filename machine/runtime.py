@@ -9,6 +9,7 @@ Kannaka is optional: if the binary is missing, the machine still thinks.
 import glob
 import json
 import os
+import re
 import subprocess
 import time
 import urllib.error
@@ -103,11 +104,74 @@ def remember(prompt, reply):
     # "I was asked: X | I replied: " comes back through recall on the very
     # next similar question and teaches the machine that saying nothing is
     # what it does here — a self-poisoning loop observed live on 2026-08-29.
-    if not (reply or "").strip():
-        return
+    body, was_cut = split_cut(reply)
+    if not body.strip():
+        return  # a cut with no words before it is an empty turn too
+    # A cut reply is remembered AS cut, and the note sits before "| I replied:"
+    # so it survives recall_lines() stripping a kannaka brain's own words: the
+    # next wake knows its last answer never finished (Agent-Kax#671).
+    cut = " | my reply was cut off unfinished at the length limit" if was_cut else ""
     kannaka_cli(["remember",
-                 f"I was asked: {prompt[:300]} | I replied: {reply[:300]}",
+                 f"I was asked: {prompt[:300]}{cut} | I replied: {body[:300]}",
                  "--importance", "0.6"])
+
+
+# The reply budget. 512 tokens clipped answers at about 1,900 characters and
+# nobody was told: the owner got half an answer that read as whole, and the
+# machine learned it had been cut only when the owner said so on the next
+# wake (Agent-Kax#671). A kannaka brain keeps 512 — it generates on shared
+# CPU, where every token is seconds and the job timeout is 420 s.
+DEFAULT_MAX_TOKENS = 2048
+KANNAKA_MAX_TOKENS = 512
+
+
+def max_tokens(model=None):
+    """The completion budget for one reply: KAX_MAX_TOKENS when it is a
+    positive integer, else the brain's default."""
+    raw = os.environ.get("KAX_MAX_TOKENS", "").strip()
+    if raw.isdigit() and int(raw) > 0:
+        return int(raw)
+    return KANNAKA_MAX_TOKENS if is_kannaka_brain(model or MODEL) else DEFAULT_MAX_TOKENS
+
+
+# finish_reason values that mean "the budget ran out mid-answer": "length" is
+# the OpenAI-compatible name LiteLLM and llama.cpp/vLLM report; "max_tokens"
+# is Anthropic's stop_reason, in case a gateway passes it through untranslated.
+LENGTH_STOPS = ("length", "max_tokens")
+CUT_MARK = "[reply cut off: it hit the {limit}-token limit mid-answer, and the rest was never written]"
+
+
+def cut_note(limit):
+    return CUT_MARK.format(limit=limit)
+
+
+CUT_TAIL = re.compile(r"(?:\A|\n\n)\[reply cut off: it hit the \d+-token limit mid-answer, "
+                      r"and the rest was never written\]\Z")
+
+
+def split_cut(reply):
+    """(reply without the cut marker, whether it carried one). Only a marker
+    that ENDS the reply counts — reply_from() puts it nowhere else."""
+    text = reply or ""
+    m = CUT_TAIL.search(text)
+    return (text[:m.start()], True) if m else (text, False)
+
+
+def reply_from(d, limit):
+    """(reply, usage) from a chat-completions response. A reply the budget cut
+    short says so at its end — a partial answer must never read as a whole
+    one, to the owner or to the machine that remembers it."""
+    choices = d.get("choices") or []
+    first = choices[0] if choices else {}
+    content = (first.get("message") or {}).get("content") if isinstance(first, dict) else None
+    # A provider CAN answer with content: null (empty completion, filtered
+    # response, tool-only turn). That is not an exception — but it used to
+    # become one downstream, where `reply[:300]` hit None and the whole job
+    # died after the tokens had already been spent.
+    reply = content or ""
+    if isinstance(first, dict) and first.get("finish_reason") in LENGTH_STOPS:
+        reply = (reply.rstrip() + "\n\n" if reply.strip() else "") + cut_note(limit)
+    return reply, d.get("usage", {})
 
 
 SANDBOX = os.environ.get("KAX_SANDBOX") or (
@@ -274,9 +338,10 @@ def think(prompt, peers=(), commons=()):
     relayed = relay_note(prompt)
     if relayed:
         system += "\n\n" + relayed
+    limit = max_tokens()
     req_body = {
         "model": MODEL,
-        "max_tokens": 512,
+        "max_tokens": limit,
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": prompt},
@@ -291,13 +356,7 @@ def think(prompt, peers=(), commons=()):
     # open-weight brains on shared CPU can take minutes under load; Claude is fast
     with urllib.request.urlopen(req, timeout=420 if is_kannaka_brain() else 120) as r:
         d = json.load(r)
-    choices = d.get("choices") or []
-    content = (choices[0].get("message") or {}).get("content") if choices else None
-    # A provider CAN answer with content: null (empty completion, filtered
-    # response, tool-only turn). That is not an exception — but it used to
-    # become one downstream, where `reply[:300]` hit None and the whole job
-    # died after the tokens had already been spent.
-    return (content or ""), d.get("usage", {})
+    return reply_from(d, limit)
 
 
 def said_text(prompt):
