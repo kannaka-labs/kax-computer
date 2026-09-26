@@ -22,9 +22,12 @@ machines added here compete with debain2's own work unqueued.
 
 So:
 
-1. **Fix #39 first.** fc-03/04/05 already think with kannaka brains and are
-   only unreachable because debain2's host does not take signed jobs. That
-   gives the district three working open-weight machines with no move at all.
+1. **Try debain2's machines first.** fc-03, fc-04 and fc-05 already think
+   with kannaka brains and do take signed jobs: an operator wake of fc-03 on
+   2026-09-26 was answered and billed within about four minutes. They just
+   log nothing until the commons recall returns (#39), so wait minutes, not
+   seconds, before calling one dead. If three open-weight machines are
+   enough, no move is needed at all.
 2. **Move one or two machines, not all six.** Start with `agent001`. Watch
    reply times on debain2's gate before adding a second.
 3. **Do not repoint the `agent-brain` alias** at the open-weight model. It is
