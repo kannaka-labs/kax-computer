@@ -100,7 +100,7 @@ def container_of(mid):
     return f"kax-machine-{mid}"
 
 
-brains = {}   # machine id -> KAX_MODEL; a model changes only by recreating the machine
+brains = {}   # machine id -> KAX_MODEL; cleared on every roster change (Roster.reload)
 
 
 def parse_env_model(text):
@@ -182,6 +182,12 @@ class Roster:
         if mtime == self.mtime:
             return
         self.mtime = mtime
+        # A machine changes brain only by being recreated, and recreating one
+        # (create_machine.py, docs/RUN3) rewrites the roster: drop every cached
+        # KAX_MODEL so the next machine_brain() reads the new container's env.
+        # Without this a moved machine kept its old brain until the manager
+        # restarted, and so skipped the kannaka gate and commons.
+        brains.clear()
         data = json.load(open(ROSTER_PATH))
         for mid in data:
             entries[mid] = data[mid] if isinstance(data[mid], dict) else {}

@@ -29,7 +29,10 @@ So:
    seconds, before calling one dead. If three open-weight machines are
    enough, no move is needed at all.
 2. **Move one or two machines, not all six.** Start with `agent001`. Watch
-   reply times on debain2's gate before adding a second.
+   its reply times before adding a second: the `elapsed_s` in its outbox
+   records on skywave, or debain2's ollama and gateway latency. Not debain2's
+   gate, which never sees skywave's jobs (they reach debain2 gateway to
+   gateway).
 3. **Do not repoint the `agent-brain` alias** at the open-weight model. It is
    one line and moves everything at once, but every machine on it would keep
    the Claude system prompt and introduce itself as Claude Haiku 4.5, which is
@@ -93,29 +96,59 @@ ledger, not by the virtual key. The Nostr owner binding lives in the bridge's
 ```sh
 M=agent001
 C=kax-machine-$M
+# Derived here, not in step 1 of this runbook: in a new shell an unset $MK
+# makes every admin call a silent 401.
+MK=$(grep ^LITELLM_MASTER_KEY= /srv/kax/gateway/gateway.env | cut -d= -f2-)
 
 # 0. The machine must be hibernated (not running a job).
 docker inspect -f '{{.State.Running}}' $C          # expect: false
 
-# 1. Record what it was built with, and its old key.
-docker inspect -f '{{.HostConfig.Runtime}} {{.HostConfig.NanoCpus}} {{.HostConfig.Memory}}' $C
-docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' $C | grep -E '^KAX_(MODEL|IDLE_SECS|API_KEY)='
+# 1. Record everything it was built with, so nothing is lost silently.
+docker inspect $C > /srv/kax/machines/$M/pre-run3.json
+docker inspect -f '{{.Config.Image}} {{.HostConfig.Runtime}} {{.HostConfig.NanoCpus}} {{.HostConfig.Memory}}' $C
+docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' $C | grep '^KAX_'
 OLD_KEY=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' $C | sed -n 's/^KAX_API_KEY=//p')
+curl -s "http://127.0.0.1:4000/key/info?key=$OLD_KEY" -H "Authorization: Bearer $MK"   # max_budget, rpm_limit, tpm_limit
 
-# 2. Recreate on the open-weight brain, with the same runtime, cpus, memory and idle.
+# 2. Recreate on the open-weight brain with the SAME image, runtime, cpus,
+#    memory, idle and key limits as recorded above.
 docker rm $C
-cd /srv/kax/kax-computer && python3 scripts/create_machine.py --id $M --model kannaka-brain-7b-v1 \
-  --runtime <runtime> --cpus <cpus> --memory <memory> --idle <idle>
+cd /srv/kax/kax-computer && KAX_MACHINE_IMAGE=<image> python3 scripts/create_machine.py \
+  --id $M --model kannaka-brain-7b-v1 \
+  --runtime <runtime> --cpus <cpus> --memory <memory> --idle <idle> \
+  --budget <max_budget> --rpm <rpm_limit> --tpm <tpm_limit>
 
-# 3. Retire the old key, so a stale agent-brain key is not left live.
-curl -s http://127.0.0.1:4000/key/delete -H "Authorization: Bearer $MK" \
-  -H 'Content-Type: application/json' -d "{\"keys\":[\"$OLD_KEY\"]}"
+# 3. Retire the old key, and check that it really went: an unauthorised call
+#    returns an error body, not deleted_keys.
+curl http://127.0.0.1:4000/key/delete -H "Authorization: Bearer $MK" \
+  -H 'Content-Type: application/json' -d "{\"keys\":[\"$OLD_KEY\"]}"   # expect "deleted_keys"
 ```
 
 `NanoCpus` is CPUs × 10⁹ and `Memory` is bytes: convert them back to the
 flag forms (`1`, `1g`). The roster entry is rewritten as `{}`, which is what it
 already was for a machine without a desk. A machine **with** a desk needs
 `--desk <room>`.
+
+**What `create_machine.py` cannot carry over.** It sets a fixed list of
+environment variables. Anything else set on the old container is dropped,
+for example `KAX_MAX_TOKENS` (#35), `KAX_TEMPERATURE`, `KAX_BRAIN_IDENTITY`,
+or an extra `--add-host`. **If `pre-run3.json` shows any of those, stop.**
+This runbook doesn't cover that machine. It also rewrites
+`home/memory/config.toml` with the current encoder defaults. The memory store
+itself is untouched.
+
+**If step 2 fails after `docker rm`** (the gateway still booting, which takes
+about 195 s in DB mode, or `docker create` failing), the machine is on the
+roster with no container, and a key may already be minted:
+
+1. Re-run `create_machine.py` with `--model agent-brain` and the recorded
+   flags, to put the machine back as it was.
+2. Check `curl -s http://127.0.0.1:4000/key/list -H "Authorization: Bearer $MK"`
+   for a stray key aliased `$M`, and delete any that no container uses.
+
+The running manager picks up the new brain without a restart: rewriting the
+roster clears its cached `KAX_MODEL` for every machine (`Roster.reload`,
+`tests/test_brain_cache.py`).
 
 ## 3. Verify
 
