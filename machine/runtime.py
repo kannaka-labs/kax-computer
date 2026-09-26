@@ -213,6 +213,11 @@ KANNAKA_SYSTEM = (
     "for word — answer this message fresh.")
 
 
+# How long a kannaka-brain machine waits on the gateway. gateway/config.yaml's
+# timeout for an open-weight route must not be shorter (tests/test_gateway_config.py).
+KANNAKA_TIMEOUT_S = 420
+
+
 def is_kannaka_brain(model=MODEL):
     return model.lower().startswith("kannaka-brain")
 
@@ -354,7 +359,7 @@ def think(prompt, peers=(), commons=()):
         GATEWAY + "/chat/completions", data=body,
         headers={"Authorization": "Bearer " + API_KEY, "Content-Type": "application/json"})
     # open-weight brains on shared CPU can take minutes under load; Claude is fast
-    with urllib.request.urlopen(req, timeout=420 if is_kannaka_brain() else 120) as r:
+    with urllib.request.urlopen(req, timeout=KANNAKA_TIMEOUT_S if is_kannaka_brain() else 120) as r:
         d = json.load(r)
     return reply_from(d, limit)
 
