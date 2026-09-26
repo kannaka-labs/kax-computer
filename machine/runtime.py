@@ -425,8 +425,22 @@ def think_scada(prompt):
 
 
 FAILURE_TEXT_MAX = 300
-KEYISH = re.compile(r"sk-[A-Za-z0-9_\-]{6,}|Bearer\s+\S+")
+FAILURE_BODY_READ_MAX = 65536  # a proxy's HTML error page can be large
+KEYISH = re.compile(r"sk-[A-Za-z0-9_\-]{6,}|(?:Bearer|Basic)\s+\S+|(?:api[_-]?key|x-api-key)\s*[=:]\s*\S+", re.I)
+# An upstream api_base (a LAN gateway, #41) must not reach an owner's DM or a
+# room line through a connection error: URLs and IPv4 host[:port] become [host].
+URLISH = re.compile(r"\b[a-z][a-z0-9+.\-]*://\S+|\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b", re.I)
+CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 QUOTED_MESSAGE = re.compile(r'"message"\s*:\s*"((?:[^"\\]|\\.)*)"')
+
+
+def sanitize_failure(msg):
+    """The one pass every failure text gets before it is logged or written to
+    the outbox: whitespace collapsed, control characters (terminal escapes)
+    removed, key-shaped strings and hosts redacted, length capped."""
+    msg = CONTROL.sub("", " ".join(str(msg).split()))
+    msg = URLISH.sub("[host]", KEYISH.sub("[redacted]", msg))
+    return msg[:FAILURE_TEXT_MAX]
 
 
 def failure_text(e):
@@ -440,9 +454,9 @@ def failure_text(e):
     redacted and the length is bounded: this text goes to the outbox, and from
     there to whoever sent the job."""
     if not isinstance(e, urllib.error.HTTPError):
-        return str(e)
+        return sanitize_failure(e)
     try:
-        raw = e.read().decode("utf-8", "replace")
+        raw = e.read(FAILURE_BODY_READ_MAX).decode("utf-8", "replace")
     except Exception:  # noqa: BLE001 - an unreadable body still has a status
         raw = ""
     msg = raw
@@ -460,7 +474,7 @@ def failure_text(e):
     inner = QUOTED_MESSAGE.findall(msg)
     if inner:
         msg = inner[-1].replace('\\"', '"')
-    msg = KEYISH.sub("[redacted]", " ".join(msg.split()))[:FAILURE_TEXT_MAX]
+    msg = sanitize_failure(msg)
     return f"HTTP {e.code} from the gateway: {msg}" if msg else f"HTTP {e.code} from the gateway ({e.reason})"
 
 

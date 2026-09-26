@@ -103,6 +103,58 @@ def test_key_shaped_strings_are_redacted():
     assert text.count("[redacted]") == 2, text
 
 
+def test_hosts_and_urls_are_redacted():
+    """#40 review F1: an upstream api_base (#41 adds a LAN one from env) must
+    not reach an owner's DM or a room line through a connection error."""
+    body = ('{"error":{"message":"litellm.APIConnectionError: Connection error. '
+            'api_base=http://10.30.0.30:4000/v1 (also tried 192.168.1.7:11434)"}}')
+    text = runtime.failure_text(http_error(500, body, "Internal Server Error"))
+    assert "10.30.0.30" not in text and "192.168.1.7" not in text and "http://" not in text, text
+    assert text.count("[host]") == 2, text
+
+
+def test_more_credential_shapes_are_redacted():
+    body = ('{"error":{"message":"rejected Authorization: Basic dXNlcjpwYXNz; '
+            'x-api-key: abc123secret; api_key=zzz999"}}')
+    text = runtime.failure_text(http_error(401, body, "Unauthorized"))
+    for secret in ("dXNlcjpwYXNz", "abc123secret", "zzz999"):
+        assert secret not in text, (secret, text)
+
+
+def test_control_characters_are_stripped_on_both_paths():
+    """#40 review F3: no terminal escapes into the [runtime] log line."""
+    http = runtime.failure_text(http_error(400, '{"error":{"message":"bad \\u001b[31mred\\u0007 thing"}}'))
+    other = runtime.failure_text(RuntimeError("bad \x1b[31mred\x07 thing"))
+    for text in (http, other):
+        assert not re.search(r"[\x00-\x1f\x7f]", text), repr(text)
+    assert other == "bad [31mred thing", repr(other)
+
+
+def test_non_http_failures_are_sanitized_and_capped_too():
+    """#40 review F2: URLError, KeyError from reply_from, JSON errors take the
+    non-HTTP path and write to the same outbox fields."""
+    long = runtime.failure_text(Exception("x" * 2000))
+    assert len(long) == runtime.FAILURE_TEXT_MAX, len(long)
+    url = runtime.failure_text(urllib.error.URLError("[Errno 111] refused by http://10.30.0.30:4000/v1"))
+    assert "10.30.0.30" not in url and "[host]" in url, url
+
+
+def test_the_body_read_is_bounded():
+    """#40 review F4: a proxy's HTML error page can be large; read at most 64 KiB."""
+    class RecordingBody(io.BytesIO):
+        asked = None
+
+        def read(self, n=-1):
+            RecordingBody.asked = n
+            return super().read(n)
+
+    err = urllib.error.HTTPError("http://kax-gateway:4000/v1/chat/completions", 502, "Bad Gateway",
+                                 {}, RecordingBody(b"<html>" + b"x" * 200000 + b"</html>"))
+    text = runtime.failure_text(err)
+    assert RecordingBody.asked == runtime.FAILURE_BODY_READ_MAX == 65536, RecordingBody.asked
+    assert len(text) <= len("HTTP 502 from the gateway: ") + runtime.FAILURE_TEXT_MAX
+
+
 def test_length_is_bounded():
     text = runtime.failure_text(http_error(400, '{"error":{"message":"%s"}}' % ("x" * 5000)))
     assert len(text) <= len("HTTP 400 from the gateway: ") + runtime.FAILURE_TEXT_MAX, len(text)
