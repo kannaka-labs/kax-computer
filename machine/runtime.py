@@ -188,11 +188,13 @@ def brain_identity(model=MODEL):
         return override
     m = model.lower()
     if m == "agent-brain":
-        # The alias is pinned to claude-sonnet-4-5 in gateway/config.yaml on
+        # The alias is pinned to claude-haiku-4-5 in gateway/config.yaml on
         # every host. Say the version: without it the model guessed, and
         # every container-generation machine introduced itself as
-        # "Claude 3.5 Sonnet" on 2026-09-16. If the alias moves, move this.
-        return "Claude Sonnet 4.5 (by Anthropic), reached as the KAX gateway alias agent-brain"
+        # "Claude 3.5 Sonnet" on 2026-09-16. The alias did move (to Haiku)
+        # and this line did not, so tests/test_failure_text.py now reads the
+        # config and fails when the two disagree.
+        return "Claude Haiku 4.5 (by Anthropic), reached as the KAX gateway alias agent-brain"
     if m.startswith(("claude", "anthropic")):
         return f"Claude (by Anthropic), model '{model}' via the KAX gateway"
     if m.startswith("kannaka-brain"):
@@ -422,6 +424,60 @@ def think_scada(prompt):
     return f"{verb}: {scada_summary(verb, body)}", {}
 
 
+FAILURE_TEXT_MAX = 300
+FAILURE_BODY_READ_MAX = 65536  # a proxy's HTML error page can be large
+KEYISH = re.compile(r"sk-[A-Za-z0-9_\-]{6,}|(?:Bearer|Basic)\s+\S+|(?:api[_-]?key|x-api-key)\s*[=:]\s*\S+", re.I)
+# An upstream api_base (a LAN gateway, #41) must not reach an owner's DM or a
+# room line through a connection error: URLs and IPv4 host[:port] become [host].
+URLISH = re.compile(r"\b[a-z][a-z0-9+.\-]*://\S+|\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b", re.I)
+CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+QUOTED_MESSAGE = re.compile(r'"message"\s*:\s*"((?:[^"\\]|\\.)*)"')
+
+
+def sanitize_failure(msg):
+    """The one pass every failure text gets before it is logged or written to
+    the outbox: whitespace collapsed, control characters (terminal escapes)
+    removed, key-shaped strings and hosts redacted, length capped."""
+    msg = CONTROL.sub("", " ".join(str(msg).split()))
+    msg = URLISH.sub("[host]", KEYISH.sub("[redacted]", msg))
+    return msg[:FAILURE_TEXT_MAX]
+
+
+def failure_text(e):
+    """What a failed job says about why. For an HTTP error from the gateway
+    that is the gateway's own explanation: str(HTTPError) is only the status
+    line, and on 2026-09-26 every agent-brain machine answered "HTTP Error
+    400: Bad Request" while the body said the Anthropic account was out of
+    credit — a one-line cause that took a host-less investigation to find
+    (#38). LiteLLM wraps the provider's JSON inside its own message, so the
+    innermost "message" is the sentence worth keeping. Key-shaped strings are
+    redacted and the length is bounded: this text goes to the outbox, and from
+    there to whoever sent the job."""
+    if not isinstance(e, urllib.error.HTTPError):
+        return sanitize_failure(e)
+    try:
+        raw = e.read(FAILURE_BODY_READ_MAX).decode("utf-8", "replace")
+    except Exception:  # noqa: BLE001 - an unreadable body still has a status
+        raw = ""
+    msg = raw
+    try:
+        d = json.loads(raw)
+        err = d.get("error") if isinstance(d, dict) else None
+        if isinstance(err, dict):
+            msg = str(err.get("message") or "")
+        elif isinstance(err, str):
+            msg = err
+        elif isinstance(d, dict) and d.get("detail"):
+            msg = str(d["detail"])
+    except ValueError:
+        pass
+    inner = QUOTED_MESSAGE.findall(msg)
+    if inner:
+        msg = inner[-1].replace('\\"', '"')
+    msg = sanitize_failure(msg)
+    return f"HTTP {e.code} from the gateway: {msg}" if msg else f"HTTP {e.code} from the gateway ({e.reason})"
+
+
 def outbox_record(jid, reply, usage, elapsed_s=None, error=None, model=MODEL, agent=AGENT):
     """The one shape of an outbox result. `model` is the provenance line the
     corpus exporter reads (kannaka-memory tools/corpus: generated_by =
@@ -463,10 +519,11 @@ def main():
                 # sent it — an operator, or an owner waiting on a Nostr DM —
                 # holding an open request forever, which reads as a dead
                 # machine rather than a failed job.
-                print(f"[runtime] job {path} failed: {e}", flush=True)
+                why = failure_text(e)
+                print(f"[runtime] job {path} failed: {why}", flush=True)
                 try:
                     jid = os.path.basename(path)[:-5]
-                    out = outbox_record(jid, f"[machine error] {e}", {}, error=str(e))
+                    out = outbox_record(jid, f"[machine error] {why}", {}, error=why)
                     tmp = os.path.join(OUTBOX, f".{jid}.tmp")
                     json.dump(out, open(tmp, "w"))
                     os.replace(tmp, os.path.join(OUTBOX, f"{jid}.json"))
