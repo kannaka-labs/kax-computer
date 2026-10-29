@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Tests (Python ${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        python: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install what the tests import
+        run: python -m pip install -r tests/requirements.txt
+      # test_runtime_scada_brain passes alone and fails after the rest of the
+      # suite (an order dependence, tracked in the issue linked from the PR
+      # that added this workflow), so it runs in its own process. Every test
+      # still runs; nothing is deselected for good.
+      - name: The suite, minus the order-dependent test
+        run: python -m pytest tests -q --deselect tests/test_scada_desk.py::test_runtime_scada_brain
+      - name: The order-dependent test, in isolation
+        run: python -m pytest tests/test_scada_desk.py -q

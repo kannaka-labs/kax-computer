@@ -1,0 +1,10 @@
+# What the test suite imports beyond the standard library, pinned loosely.
+# Derived by running tests/ on a clean Linux venv (2026-10-29); the services
+# themselves are installed by scripts/ and systemd/, not from here.
+pytest
+nats-py>=2.7
+cryptography>=42
+httpx>=0.27
+pyyaml>=6
+websockets>=12
+coincurve>=19
