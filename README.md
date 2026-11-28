@@ -243,6 +243,26 @@ while the VM runs, that copy is stale by design (single writer).
 Not yet: the jailer (cgroups/chroot/seccomp on top of KVM), snapshots,
 migrating an existing container machine's memory into a data disk.
 
+## Machine kinds, and the service machine
+
+Three kinds of machine share the roster, the wallets and the fleet snapshot:
+
+| kind | roster entry | what it does |
+|---|---|---|
+| container | `{}` | gVisor or runc; wakes for a signed job, answers, hibernates |
+| microVM | `{"runtime": "firecracker", "slot": n, ...}` | the same contract in its own KVM guest |
+| service | a microVM entry with a `service` block | runs one long-lived network service; no runtime, no wakes |
+
+A service machine (`create_machine.py --runtime firecracker --service ...`) is
+started by the manager and kept running until an operator stops it or its
+wallet is empty, is charged runtime every minute it runs (the same ledger row
+a hibernate writes), is reached only on `127.0.0.1:<host_port>` of its host
+through a forwarder in the manager, and may open no connection of its own: a
+firewall rule per tap, applied by root, and the manager will not start one
+without it. Firecracker only, created by the host operator only, and without
+an LLM key unless asked. `docs/SERVICE-MACHINES.md` has the isolation it does
+and does not have, the scripts, and two worked examples.
+
 ## District feed + remote provisioning (v0.9-v0.10)
 
 The manager mirrors every ledger row to `KAX.machine.<id>.events` and a full

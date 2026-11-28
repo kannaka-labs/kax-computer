@@ -6,6 +6,16 @@ The running manager picks it up on the next roster mtime check — no restart.
 Usage (on the machine host, as a user in the docker group):
   python3 create_machine.py --id agent002 [--budget 1.0] [--rpm 30] [--tpm 20000]
                             [--model agent-brain] [--idle 120] [--cpus 1] [--memory 1g]
+
+A service machine (docs/SERVICE-MACHINES.md) runs one long-lived command
+instead of the runtime, is a Firecracker microVM only, gets no LLM key unless
+--service-llm, and is created stopped:
+  python3 create_machine.py --id plant7-scada --runtime firecracker --service
+                            --service-cmd '["/usr/local/bin/node","app/dist/index.js"]'
+                            --service-port 5000 [--service-image node22]
+                            [--service-health /api/health] [--service-name NAME]
+                            [--service-host-port N] [--service-env-file FILE]
+                            [--service-llm] [--cpus 1] [--memory 768m] [--disk 4G]
 """
 import argparse
 import json
@@ -17,6 +27,7 @@ import urllib.request
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "manager"))
 import fc_backend  # noqa: E402  (flat next to this file on a host; ../manager in the repo)
+import service as service_kind  # noqa: E402
 
 BASE = os.environ.get("KAX_BASE", "/srv/kax")
 GATEWAY_ADMIN = os.environ.get("KAX_GATEWAY_ADMIN", "http://127.0.0.1:4000")
@@ -98,6 +109,8 @@ def provision(
     desk=None,
     scada_url=None,
     scada_key=None,
+    service=None,
+    disk=None,
 ):
     """Create one machine: mint its budgeted virtual key, build the container
     (or firecracker microVM) on the tenant network, write its kannaka config,
@@ -121,6 +134,9 @@ def provision(
         raise RuntimeError(f"container {container} already exists")
     if os.path.exists(os.path.join(fc_backend.fc_dir(mid), "home.ext4")):
         raise RuntimeError(f"firecracker machine {mid} already exists")
+
+    if service is not None:
+        return _provision_service(mid, home, service, runtime, budget, rpm, tpm, model, cpus, memory, disk)
 
     for d in ("inbox/processed", "outbox/sent", "workspace", "memory", ".kannaka"):
         os.makedirs(os.path.join(home, d), exist_ok=True)
@@ -199,6 +215,52 @@ def provision(
     return vkey
 
 
+def _provision_service(mid, home, service, runtime, budget, rpm, tpm, model, cpus, memory, disk):
+    """A service machine: a microVM that runs service["cmd"] for as long as it
+    is up. `service` holds cmd, port and optionally name, image, health,
+    host_port, env (a dict for the service's environment) and llm. Returns
+    the virtual key when llm was asked for, else None: a service that never
+    calls a model holds no key to leak."""
+    if runtime != "firecracker":
+        # A service is reached at a fixed address behind a host port, and it
+        # listens for traffic from outside its own trust: that takes the
+        # stable slot IP and the KVM boundary only a microVM has.
+        raise ValueError("a service machine must use --runtime firecracker")
+    roster = json.load(open(ROSTER_PATH)) if os.path.exists(ROSTER_PATH) else {}
+    slot = fc_backend.free_slot(roster)
+    host_port = service.get("host_port") or service_kind.free_host_port(roster, slot)
+    if host_port in service_kind.host_ports(roster):
+        raise ValueError(f"host port {host_port} is already held by another service machine")
+    block = service_kind.service_block(
+        name=service.get("name") or mid, cmd=service.get("cmd"), port=service.get("port"),
+        host_port=host_port, image=service.get("image"), health=service.get("health"),
+        llm=service.get("llm"))
+    extra = dict(service.get("env") or {})
+    for k, v in extra.items():
+        if k.startswith("KAX_SERVICE_") or "\n" in str(v):
+            raise ValueError(f"service env {k}: reserved name or multi-line value")
+    os.makedirs(os.path.join(home, "data"), exist_ok=True)
+    env = dict(extra)
+    env.update({"KAX_AGENT_ID": mid, "KAX_SERVICE_NAME": block["name"],
+                "KAX_SERVICE_CMD": json.dumps(block["cmd"])})
+    vkey = None
+    if block["llm"]:
+        vkey = mint_key(mid, budget, rpm, tpm, model)
+        env.update({"KAX_GATEWAY": f"http://{GATEWAY_TENANT_IP}:4000/v1",
+                    "KAX_API_KEY": vkey, "KAX_MODEL": model})
+    entry = fc_backend.create(mid, slot, env, vcpus=max(1, int(float(cpus))), mem_mib=_mem_mib(memory),
+                              home_size=disk or fc_backend.HOME_DISK_SIZE,
+                              rootfs=fc_backend.service_rootfs(block["image"]))
+    # Created stopped: the application is not on the disk yet, and the rules
+    # that isolate its tap are applied by root (kax-fc-net) after this.
+    entry["service"] = dict(block, stopped=True)
+    roster[mid] = entry
+    tmp = ROSTER_PATH + ".tmp"
+    json.dump(roster, open(tmp, "w"), indent=1)
+    os.replace(tmp, ROSTER_PATH)
+    return vkey
+
+
 def _mem_mib(memory):
     """docker-style memory string ("1g", "512m", "1024") -> MiB"""
     m = str(memory).strip().lower()
@@ -227,13 +289,51 @@ def main():
                    help="a city room id the machine has a desk in (e.g. scada); announced in the fleet snapshot")
     p.add_argument("--scada-url", default=None, help="edge URL as seen from the tenant network (default http://scada-edge:5000)")
     p.add_argument("--scada-key-file", default=None, help="file holding a read-scoped 0xSCADA API key")
+    p.add_argument("--service", action="store_true",
+                   help="a service machine: one long-lived command, firecracker only (docs/SERVICE-MACHINES.md)")
+    p.add_argument("--service-cmd", default=None, help="the command, as a JSON argv array or a string (no shell)")
+    p.add_argument("--service-port", type=int, default=None, help="the TCP port the service listens on in the guest")
+    p.add_argument("--service-image", default=None,
+                   help="a named service rootfs (fc/services/<name>.ext4); default is the shared machine rootfs")
+    p.add_argument("--service-health", default=None, help="URL path for the health GET, e.g. /api/health")
+    p.add_argument("--service-name", default=None, help="name shown in the fleet snapshot (default: the machine id)")
+    p.add_argument("--service-host-port", type=int, default=None,
+                   help="loopback port on this host (default: 18000 + slot)")
+    p.add_argument("--service-env-file", default=None, help="KEY=VALUE lines for the service's environment")
+    p.add_argument("--service-llm", action="store_true",
+                   help="mint a virtual key and let the guest reach the gateway (default: no key, no gateway)")
+    p.add_argument("--disk", default=None, help="data disk size for a firecracker machine, e.g. 4G (default 2G)")
     a = p.parse_args()
     scada_key = open(a.scada_key_file).read().strip() if a.scada_key_file else None
+    svc = None
+    if a.service:
+        if not a.service_cmd or a.service_port is None:
+            sys.exit("--service needs --service-cmd and --service-port")
+        try:
+            svc_env = service_kind.parse_env(open(a.service_env_file).read()) if a.service_env_file else {}
+        except ValueError as e:
+            sys.exit(str(e))
+        svc = {"cmd": a.service_cmd, "port": a.service_port, "image": a.service_image,
+               "health": a.service_health, "name": a.service_name, "host_port": a.service_host_port,
+               "env": svc_env, "llm": a.service_llm}
     try:
         vkey = provision(a.id, a.budget, a.rpm, a.tpm, a.model, a.idle, a.cpus, a.memory, a.runtime,
-                         brain=a.brain, desk=a.desk, scada_url=a.scada_url, scada_key=scada_key)
+                         brain=a.brain, desk=a.desk, scada_url=a.scada_url, scada_key=scada_key,
+                         service=svc, disk=a.disk)
     except (ValueError, RuntimeError) as e:
         sys.exit(str(e))
+    if svc:
+        entry = json.load(open(ROSTER_PATH))[a.id]
+        s = entry["service"]
+        print(f"service machine {a.id} created (stopped)")
+        print(f"  microvm:   slot {entry['slot']} tap={fc_backend.slot_tap(entry['slot'])} "
+              f"vcpus={entry['vcpus']} mem={entry['mem_mib']}MiB image={s['image'] or 'shared rootfs'}")
+        print(f"  service:   {s['name']} port {s['port']} -> 127.0.0.1:{s['host_port']} on this host")
+        print(f"  key:       {vkey[:14] + '...' if vkey else 'none (no LLM key was asked for)'}")
+        print("  next:      sudo systemctl restart kax-fc-net     (isolates the tap; the manager will not start it before)")
+        print(f"             sudo bash scripts/service_install.sh {a.id} <app.tar.gz>")
+        print(f"             python3 scripts/service_ctl.py start {a.id}")
+        return
     print(f"machine {a.id} created (hibernated)")
     if a.runtime == "firecracker":
         entry = json.load(open(ROSTER_PATH))[a.id]

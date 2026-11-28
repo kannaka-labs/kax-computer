@@ -31,6 +31,8 @@ one of two lab VMs on AE0RM's Proxmox behind Cloudflare Zero Trust (org
     fc.sock v.sock console.log firecracker.pid   # live while running
   fc/                           # shared firecracker assets (fc_build_rootfs.sh)
     vmlinux rootfs.ext4         #   CI guest kernel 6.1.155, ro rootfs from kax-machine:0.6
+    services/<name>.ext4        #   named ro rootfs images for service machines (SERVICE-MACHINES.md)
+  manager/service_billing.json  # service machines: runtime charged up to when, per machine
 ```
 
 Firecracker host prerequisites (skywave has them since 2026-09-05): `/dev/kvm`
