@@ -24,6 +24,7 @@ import json
 import os
 import re
 import shlex
+import socket
 import time
 
 BILL_PERIOD_S = 60
@@ -333,7 +334,7 @@ class Forwarder:
         self.log = log
         self.bind = bind
         self._servers = {}   # mid -> (server, (host_port, target_ip, target_port))
-        self._conns = {}     # mid -> open connection count
+        self._open = {}      # mid -> writers of its open connections, both sides
         self._failed = {}    # mid -> the target whose bind failure was already logged
 
     def listening(self, mid):
@@ -365,6 +366,14 @@ class Forwarder:
         self._failed.pop(mid, None)
         if cur:
             cur[0].close()
+        # A connection to a guest that is gone would otherwise hang until TCP
+        # gave up on it: end them with the listener.
+        for w in list(self._open.get(mid, ())):
+            try:
+                w.close()
+            except (OSError, RuntimeError):
+                pass
+        if cur:
             await cur[0].wait_closed()
 
     async def prune(self, keep):
@@ -373,19 +382,26 @@ class Forwarder:
 
     async def _handle(self, mid, ip, port, reader, writer):
         up_writer = None
-        self._conns[mid] = self._conns.get(mid, 0) + 1
+        mine = self._open.setdefault(mid, set())
+        mine.add(writer)
         try:
-            if self._conns[mid] > MAX_CONNECTIONS:
+            if len(mine) > 2 * MAX_CONNECTIONS:
                 return
             up_reader, up_writer = await asyncio.wait_for(
                 asyncio.open_connection(ip, port), CONNECT_TIMEOUT_S)
+            mine.add(up_writer)
+            for w in (writer, up_writer):
+                # So a peer that vanished without closing is noticed in the end.
+                sock = w.get_extra_info("socket")
+                if sock is not None:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
             await asyncio.gather(_copy(reader, up_writer), _copy(up_reader, writer))
         except (OSError, asyncio.TimeoutError):
             pass
         finally:
-            self._conns[mid] -= 1
             for w in (writer, up_writer):
                 if w is not None:
+                    mine.discard(w)
                     try:
                         w.close()
                     except (OSError, RuntimeError):

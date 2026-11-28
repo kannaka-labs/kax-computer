@@ -65,6 +65,8 @@ async def learn_fleet(nc, seconds=75):
         host = s.get("host") or "?"
         got.add(host)
         for mid, st in (s.get("machines") or {}).items():
+            if st.get("kind") == "service":
+                continue  # a service machine takes no jobs; a ping would only be refused
             fleet[mid] = {"host": host, "balance_minor": st.get("balance_minor", 0),
                           "running": bool(st.get("running"))}
 

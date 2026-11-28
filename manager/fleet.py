@@ -36,6 +36,7 @@ class Fleet:
         self._now = now
         self._owner = {}   # machine id -> (host, last_seen)
         self._brain = {}   # machine id -> the model it thinks with, if its host said
+        self._service = set()   # machine ids their host announced as service machines
 
     # --- learning -----------------------------------------------------------
 
@@ -55,6 +56,11 @@ class Fleet:
                 ent = machines.get(mid) if isinstance(machines, dict) else None
                 if isinstance(ent, dict) and isinstance(ent.get("brain"), str):
                     self._brain[mid] = ent["brain"]
+                # A service machine answers no job, so it is nobody's peer.
+                if isinstance(ent, dict) and ent.get("kind") == "service":
+                    self._service.add(mid)
+                else:
+                    self._service.discard(mid)
         return n
 
     def learn_event(self, mid, row):
@@ -90,7 +96,7 @@ class Fleet:
         out = []
         for mid in sorted(self._owner):
             host = self.owner_of(mid)
-            if host:
+            if host and mid not in self._service:
                 out.append({"id": mid, "host": host, "brain": self._brain.get(mid)})
         return out
 

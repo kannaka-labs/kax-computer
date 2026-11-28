@@ -545,7 +545,7 @@ async def main():
         with: our roster, then what other hosts' snapshots taught fleet.py.
         Carried in the job so a machine can tell its kin from the rest."""
         own = [{"id": m, "host": HOST, "brain": machine_brain(m)}
-               for m in sorted(roster.machines) if m != mid]
+               for m in sorted(roster.machines) if m != mid and not is_service(m)]
         return own + fleet.peers()
     # Asks relayed for our own machines, until answered or timed out (relay.py).
     pending = relay.PendingAsks(timeout_s=int(os.environ.get("KAX_ASK_TIMEOUT_S", relay.ASK_TIMEOUT_S)),

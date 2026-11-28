@@ -341,6 +341,13 @@ def run_service(env, mid, argv, stopping):
             out.note("service did not exit in time: SIGKILL")
         kill_group(proc.pid, signal.SIGKILL)
         proc.returncode = code if code is not None else -signal.SIGKILL
+    if os.getpid() == 1:
+        # Anything the service left in another session would hold the data
+        # disk busy at unmount. As PID 1 this reaches every process but init.
+        try:
+            os.kill(-1, signal.SIGKILL)
+        except OSError:
+            pass
     out.close()
 
 

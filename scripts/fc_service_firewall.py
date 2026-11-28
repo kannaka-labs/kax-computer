@@ -18,7 +18,10 @@ jump out of the KAX-FC-GUARD chain, which kax-fc-net hooks first in INPUT
 
 Rules match the tap device (physdev), not an address: a guest is root in its
 own kernel and can claim any IP or MAC, but it cannot change which tap its
-frames arrive on. Over IPv6 a service tap is dropped outright.
+frames arrive on. A packet from a service tap that claims any source address
+but the slot's own is dropped before anything else, so a guest that answers
+ARP for the gateway's address cannot complete a handshake with another
+machine in the gateway's name. Over IPv6 a service tap is dropped outright.
 
 `state` prints one "<tap> <mode>" line per service tap. kax-fc-net writes it
 to /run/kax-fc-net.state AFTER the rules are in place, and the manager will
@@ -33,6 +36,15 @@ import sys
 TAP_PREFIX = os.environ.get("KAX_FC_TAP_PREFIX", "kaxtap")
 GATEWAY_IP = os.environ.get("KAX_GATEWAY_TENANT_IP", "172.19.0.250")
 GATEWAY_PORT = os.environ.get("KAX_GATEWAY_PORT", "4000")
+IP_BASE = os.environ.get("KAX_FC_IP_BASE", "172.19.100.0")
+
+
+def tap_ip(tap):
+    """The one address a slot's guest is given (fc_backend.slot_ip)."""
+    slot = int(tap[len(TAP_PREFIX):])
+    a, b, c, d = (int(x) for x in IP_BASE.split("."))
+    n = (a << 24 | b << 16 | c << 8 | d) + slot + 1
+    return f"{n >> 24 & 255}.{n >> 16 & 255}.{n >> 8 & 255}.{n & 255}"
 
 
 def service_taps(roster, taps):
@@ -73,6 +85,7 @@ def rules4(modes, gateway_ip=None, gateway_port=None):
     ]
     for tap, mode in modes.items():
         chain = "KAX-FC-SVC-LLM" if mode == "llm" else "KAX-FC-SVC"
+        lines.append(f"-A KAX-FC-GUARD -m physdev --physdev-in {tap} ! -s {tap_ip(tap)} -j DROP")
         lines.append(f"-A KAX-FC-GUARD -m physdev --physdev-in {tap} -j {chain}")
     return "\n".join(lines + ["COMMIT"]) + "\n"
 

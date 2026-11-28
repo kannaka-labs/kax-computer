@@ -167,10 +167,17 @@ def test_a_service_guest_can_answer_and_open_nothing():
                    "-A KAX-FC-SVC-LLM -p tcp -d 172.19.0.250 --dport 4000 -j ACCEPT",
                    "-A KAX-FC-SVC-LLM -j DROP"]
     guard = [ln for ln in lines if ln.startswith("-A KAX-FC-GUARD ")]
-    assert guard == ["-A KAX-FC-GUARD -m physdev --physdev-in kaxtap3 -j KAX-FC-SVC",
+    assert guard == ["-A KAX-FC-GUARD -m physdev --physdev-in kaxtap3 ! -s 172.19.100.4 -j DROP",
+                     "-A KAX-FC-GUARD -m physdev --physdev-in kaxtap3 -j KAX-FC-SVC",
+                     "-A KAX-FC-GUARD -m physdev --physdev-in kaxtap5 ! -s 172.19.100.6 -j DROP",
                      "-A KAX-FC-GUARD -m physdev --physdev-in kaxtap5 -j KAX-FC-SVC-LLM"]
-    # matched by the tap a frame arrives on; a guest can forge an address, not that
-    assert " -s " not in text and "--mac-source" not in text
+    # Every rule is matched by the tap a frame arrives on: a guest can forge
+    # an address, not that. The address only narrows (a forged source is
+    # dropped first), it never admits.
+    assert all("--physdev-in kaxtap" in ln for ln in guard) and "--mac-source" not in text
+    assert [ln for ln in lines if " -s " in ln and not ln.endswith("-j DROP")] == []
+    assert fc_service_firewall.tap_ip("kaxtap3") == fc_backend.slot_ip(3)
+    assert fc_service_firewall.tap_ip("kaxtap15") == fc_backend.slot_ip(15)
     # the three chains are declared, which is what makes --noflush replace them whole
     assert [ln for ln in lines if ln.startswith(":")] == [
         ":KAX-FC-GUARD - [0:0]", ":KAX-FC-SVC - [0:0]", ":KAX-FC-SVC-LLM - [0:0]"]

@@ -359,8 +359,18 @@ def test_forwarder_relays_both_ways_on_loopback_only():
         assert await asyncio.wait_for(r.read(), 5) == b"PLANT|bye"
         w.close()
 
+        # a connection still open when the machine goes down is ended, not left to hang
+        r2, w2 = await asyncio.open_connection("127.0.0.1", host_port)
+        w2.write(b"x")
+        assert await r2.readexactly(1) == b"X"
         await fwd.close("svc")
         assert not fwd.listening("svc")
+        try:
+            assert await asyncio.wait_for(r2.read(), 5) == b""
+        except ConnectionError:
+            pass
+        w2.close()
+        assert fwd._open["svc"] == set() or await asyncio.sleep(0.2) or fwd._open["svc"] == set()
         try:
             await asyncio.open_connection("127.0.0.1", host_port)
             assert False, "the port must refuse once the machine is down"
@@ -449,3 +459,51 @@ def test_public_status_has_no_address_and_no_host_port():
     backoff = service.public_status(svc, {"status": {"state": "backoff", "since": None, "restarts": 4}}, None)
     assert backoff["up"] is False and backoff["restarts"] == 4
     assert service.public_status(svc, {"error": "bad_role"}, None)["up"] is False   # an old guest agent
+
+
+def test_a_service_machine_on_another_host_is_owned_but_is_nobodys_peer():
+    import fleet
+    f = fleet.Fleet("debain2", now=lambda: 1_000_000.0)
+    snap = {"host": "skywave", "machines": {
+        "fc-01": {"running": False, "balance_minor": 5, "jobs_served": 3, "brain": "agent-brain", "desk": None},
+        "plant7-scada": {"running": True, "balance_minor": 9, "jobs_served": 0, "brain": None, "desk": None,
+                         "kind": "service",
+                         "service": {"name": "plant7-scada", "port": 5000, "up": True, "since": 1.0,
+                                     "restarts": 0, "health": {"ok": True, "ms": 3}}}}}
+    assert f.learn_snapshot(snap) == 2                 # the two new keys do not disturb what a reader learns
+    assert f.owner_of("plant7-scada") == "skywave"     # a job for it is skywave's to refuse, not a ghost here
+    assert f.peers() == [{"id": "fc-01", "host": "skywave", "brain": "agent-brain"}]
+    del snap["machines"]["plant7-scada"]["kind"]       # recreated as an ordinary machine: a peer again
+    f.learn_snapshot(snap)
+    assert [p["id"] for p in f.peers()] == ["fc-01", "plant7-scada"]
+
+
+def test_health_and_a_page_through_the_forwarder_to_the_static_server():
+    # The whole inbound path with the guest replaced by a local process: the
+    # static server a service machine runs, the forwarder in front of it, the
+    # health probe and a plain GET through both.
+    import threading
+    import urllib.request
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "machine", "services"))
+    import static_server
+    root = os.path.realpath(tempfile.mkdtemp())
+    open(os.path.join(root, "index.html"), "w").write("<h1>ESCO</h1>")
+    guest = static_server.make_server(root, "/esco/", "127.0.0.1", 0)
+    threading.Thread(target=guest.serve_forever, daemon=True).start()
+
+    async def run():
+        fwd = service.Forwarder(log=lambda m: None)
+        host_port = _free_port()
+        assert await fwd.ensure("plant7-esco", host_port, "127.0.0.1", guest.server_address[1])
+        assert (await service.http_health("127.0.0.1", host_port, "/esco/"))["ok"] is True
+        assert (await service.http_health("127.0.0.1", host_port, "/esco/missing"))["ok"] is False
+        body = await asyncio.to_thread(
+            lambda: urllib.request.urlopen(f"http://127.0.0.1:{host_port}/esco/", timeout=5).read())
+        assert body == b"<h1>ESCO</h1>"
+        await fwd.close("plant7-esco")
+
+    try:
+        asyncio.run(run())
+    finally:
+        guest.shutdown()
+        guest.server_close()
