@@ -334,7 +334,8 @@ SCADA_PROFILE=plant
 BASE_PATH=/scada
 FRAME_ANCESTORS=<the origins allowed to frame it>
 PLANT_PUBLIC_READ=<as the game requires>
-API_KEYS_FILE=/home/kax/secrets/api_keys
+API_KEYS=<key:name:scope+scope,...>
+TRUST_PROXY=1
 SQLITE_DATABASE_PATH=/home/kax/data/scada.db
 NATS_URL=nats://127.0.0.1:1
 ```
@@ -348,16 +349,31 @@ port is the manager's forwarder.
 ```sh
 bash scripts/fc_build_service_rootfs.sh node22
 python3 scripts/create_machine.py --id plant7-scada --runtime firecracker --service \
-    --service-image node22 --service-cmd '["/usr/local/bin/node","app/dist/index.js"]' \
-    --service-port 5000 --service-health /scada/api/health --service-env-file scada.env \
+    --service-image node22 \
+    --service-cmd '["/bin/sh","-c","cd /home/kax/app && exec /usr/local/bin/node dist/server/index.cjs"]' \
+    --service-port 5000 --service-health /healthz --service-env-file scada.env \
     --memory 768m --disk 4G
 sudo systemctl restart kax-fc-net
 sudo bash scripts/service_install.sh plant7-scada scada-bundle.tar.gz
-sudo bash scripts/service_install.sh plant7-scada --put api_keys secrets/api_keys
 # fund its wallet from the operator seat: kax_send.py plant7-scada --grant <credits>
 python3 scripts/service_ctl.py start plant7-scada
 python3 scripts/service_ctl.py status plant7-scada
 ```
+
+What the first real run on skywave (2026-11-28) settled:
+
+- The service starts in `/home/kax`, one directory above `app/`. 0xSCADA looks
+  for its built client under the working directory, so the command changes
+  into `app/` first. The command is fixed at create time (`KAX_SERVICE_CMD`);
+  `service_install.sh --env` cannot change it.
+- 0xSCADA takes its keys from `API_KEYS` in the environment; it has no key
+  file option.
+- Build the bundle in `node:22-bookworm` and run
+  `npm rebuild sqlite3 --build-from-source` after `npm ci --omit=dev`: the
+  prebuilt `sqlite3` binary needs glibc 2.38 and the image has 2.36.
+- Pack it with `tar --hard-dereference`: npm leaves hard links in
+  `node_modules`, and `service_install.sh` refuses a tarball that has one.
+- `/healthz` is answered outside the base path and without a key.
 
 The health path must be one the server answers 2xx on without a key; check it
 with `curl` against the loopback port once it is up and correct the roster if
