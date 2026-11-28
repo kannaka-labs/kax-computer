@@ -46,6 +46,9 @@ BASE = os.environ.get("KAX_BASE", "/srv/kax")
 FC_DIR = os.environ.get("KAX_FC_DIR", f"{BASE}/fc")
 KERNEL = os.environ.get("KAX_FC_KERNEL", f"{FC_DIR}/vmlinux")
 ROOTFS = os.environ.get("KAX_FC_ROOTFS", f"{FC_DIR}/rootfs.ext4")
+# Named read-only rootfs images for service machines (docs/SERVICE-MACHINES.md),
+# built by scripts/fc_build_service_rootfs.sh.
+SERVICE_ROOTFS_DIR = os.environ.get("KAX_FC_SERVICE_ROOTFS_DIR", f"{FC_DIR}/services")
 FIRECRACKER = os.environ.get("KAX_FIRECRACKER_BIN", "/usr/local/bin/firecracker")
 MKFS = os.environ.get("KAX_MKFS_EXT4", "/usr/sbin/mkfs.ext4")
 DEBUGFS = os.environ.get("KAX_DEBUGFS", "/usr/sbin/debugfs")
@@ -99,6 +102,11 @@ def is_firecracker(entry):
     return isinstance(entry, dict) and entry.get("runtime") == "firecracker"
 
 
+def service_rootfs(image):
+    """The rootfs a service machine boots: a named image, or the shared one."""
+    return f"{SERVICE_ROOTFS_DIR}/{image}.ext4" if image else ROOTFS
+
+
 # ---------------------------------------------------------------- create
 
 def write_env(mid, env):
@@ -127,7 +135,7 @@ def build_home_disk(mid, size=HOME_DISK_SIZE):
     return out
 
 
-def write_config(mid, slot, vcpus=1, mem_mib=1024):
+def write_config(mid, slot, vcpus=1, mem_mib=1024, rootfs=None):
     d = fc_dir(mid)
     os.makedirs(d, exist_ok=True)
     cfg = {
@@ -138,7 +146,7 @@ def write_config(mid, slot, vcpus=1, mem_mib=1024):
                           "root=/dev/vda ro init=/sbin/init"),
         },
         "drives": [
-            {"drive_id": "rootfs", "path_on_host": ROOTFS,
+            {"drive_id": "rootfs", "path_on_host": rootfs or ROOTFS,
              "is_root_device": True, "is_read_only": True},
             {"drive_id": "home", "path_on_host": os.path.join(d, "home.ext4"),
              "is_root_device": False, "is_read_only": False},
@@ -156,17 +164,17 @@ def write_config(mid, slot, vcpus=1, mem_mib=1024):
     return path
 
 
-def create(mid, slot, env, vcpus=1, mem_mib=1024, home_size=HOME_DISK_SIZE):
+def create(mid, slot, env, vcpus=1, mem_mib=1024, home_size=HOME_DISK_SIZE, rootfs=None):
     """Create a hibernated firecracker machine from an existing host home dir
     (inbox/outbox/memory/.kannaka already laid out by create_machine)."""
     if os.path.exists(os.path.join(fc_dir(mid), "home.ext4")):
         raise RuntimeError(f"firecracker machine {mid} already exists")
-    for p in (KERNEL, ROOTFS, FIRECRACKER):
+    for p in (KERNEL, rootfs or ROOTFS, FIRECRACKER):
         if not os.path.exists(p):
             raise RuntimeError(f"firecracker host not set up: missing {p}")
     write_env(mid, env)
     build_home_disk(mid, home_size)
-    write_config(mid, slot, vcpus, mem_mib)
+    write_config(mid, slot, vcpus, mem_mib, rootfs)
     return {"runtime": "firecracker", "slot": slot, "vcpus": int(vcpus), "mem_mib": int(mem_mib)}
 
 
@@ -202,6 +210,20 @@ def read_frame(reader):
     if not line:
         return None
     return json.loads(line)
+
+
+def control(mid, req, timeout=2.0):
+    """One request to the guest agent's control role, one reply (or None if
+    the guest hung up). Used for a service machine's status, log tail and
+    clean stop. Raises OSError/RuntimeError when the guest is not listening."""
+    s, f = vsock_open(os.path.join(fc_dir(mid), "v.sock"), "control", timeout=timeout)
+    try:
+        s.settimeout(timeout)
+        send_frame(s, req)
+        return read_frame(f)
+    finally:
+        f.close()
+        s.close()
 
 
 def push_jobs(sock, reader, inbox, processed, stop):
@@ -426,6 +448,8 @@ class FirecrackerBackend:
         if not os.path.exists(disk):
             return False
         home = home_of(mid)
+        if not os.path.isdir(os.path.join(home, "memory")):
+            return False  # a service machine keeps no kannaka store to mirror
         tmp = os.path.join(home, ".memory-sync")
         subprocess.run(["rm", "-rf", tmp], check=True)
         os.makedirs(tmp)

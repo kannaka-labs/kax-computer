@@ -8,7 +8,10 @@ One manager process supervises every machine in roster.json:
 
 Roster (/srv/kax/manager/roster.json): {"<machine-id>": {}} for a container
 (kax-machine-<id>, gVisor) or {"<id>": {"runtime": "firecracker", "slot": n,
-...}} for a Firecracker microVM (see fc_backend). Either way the home dir is
+...}} for a Firecracker microVM (see fc_backend). A microVM entry with a
+"service" block is a service machine: no runtime and no wakes, one long-lived
+command kept running and reachable on a loopback port (see service.py and
+docs/SERVICE-MACHINES.md). Either way the home dir is
 /srv/kax/machines/<id>/home and the mailbox contract is inbox/ + outbox/.
 The file is re-read when its mtime changes, so `create_machine.py` onboarding
 needs no manager restart.
@@ -38,6 +41,7 @@ try:
     import relay
     import fc_backend
     import qos_backend
+    import service
 except ImportError:  # run as a package (tests) vs flat on the host (systemd)
     from manager.host_memory import HostMemoryAggregate
     from manager.commons import Commons, brain_family
@@ -47,6 +51,7 @@ except ImportError:  # run as a package (tests) vs flat on the host (systemd)
     from manager import relay
     from manager import fc_backend
     from manager import qos_backend
+    from manager import service
 
 BASE = os.environ.get("KAX_BASE", "/srv/kax")
 ROSTER_PATH = f"{BASE}/manager/roster.json"
@@ -163,6 +168,24 @@ def is_quantumos(mid):
     return qos_backend.is_quantumos(entries.get(mid))
 
 
+def is_service(mid):
+    """A service machine is a Firecracker microVM with a service block; the
+    block on any other runtime is ignored."""
+    return is_firecracker(mid) and service.is_service(entries.get(mid))
+
+
+def service_hold(mid, entry):
+    """A reason a service machine must not run that the roster does not say:
+    an install has its disk, or the rules that isolate its tap are not in
+    place. Fails closed: no listed tap, no start."""
+    if os.path.exists(os.path.join(fc_backend.fc_dir(mid), "install.lock")):
+        return "install_in_progress"
+    tap = fc_backend.slot_tap(entry.get("slot"))
+    if service.firewall_mode(tap) != service.wanted_firewall_mode(entry):
+        return "firewall_not_applied"
+    return None
+
+
 def qos_name(mid):
     """The qos instance a machine id maps to (defaults to the id)."""
     return qos_backend.instance_of(mid, entries.get(mid))
@@ -202,6 +225,7 @@ class Roster:
                                       "run_started": started_at(mid) if running else None}
                 os.makedirs(os.path.join(home_of(mid), "outbox", "sent"), exist_ok=True)
                 kind = ("quantumos" if is_quantumos(mid)
+                        else "service microvm" if is_service(mid)
                         else "microvm" if is_firecracker(mid) else "container")
                 print(f"[manager] roster: watching {mid} ({kind})", flush=True)
                 if is_firecracker(mid) and self.machines[mid]["was_running"]:
@@ -577,6 +601,10 @@ async def main():
             if mid2 in roster.machines:
                 ledger("job_rejected", machine=mid2, reason="machine_already_exists")
                 return
+            if service.create_refusal(env):
+                ledger("job_rejected", machine=mid2, reason=service.create_refusal(env))
+                print(f"[manager] REJECTED ({mid2}): {service.create_refusal(env)}", flush=True)
+                return
             grant_minor = env.get("grant_minor")
             if not isinstance(grant_minor, int) or grant_minor < 0 or grant_minor > 10 * MINOR:
                 ledger("job_rejected", machine=mid2, reason="bad_grant_minor")
@@ -623,6 +651,12 @@ async def main():
             bal = wallets.apply(mid, amt, "machine_credit", signer=env["signer"], credit_id=jid)
             print(f"[manager] CREDIT {amt / MINOR:.4f} credits -> {mid} "
                   f"(balance {bal / MINOR:.4f}, signer {env['signer']})", flush=True)
+            return
+        if is_service(mid):
+            # A service machine has no runtime to read an inbox: a job would
+            # sit there unanswered. Grants and credits above still land.
+            ledger("job_rejected", machine=mid, reason="service_machine_has_no_runtime")
+            print(f"[manager] REJECTED ({mid}): service_machine_has_no_runtime", flush=True)
             return
         if not job_prompt_ok(env):
             # An empty job still wakes the machine, bills the runtime and
@@ -763,6 +797,51 @@ async def main():
     ledger("manager_start", version="0.13", machines=sorted(roster.machines))
 
     jobs_served = seed_jobs_served()  # machine -> lifetime job_out count; live rows add to it
+
+    # Service machines: kept running, billed while they run, reachable on a
+    # loopback port. Stopping one waits on the guest, so it runs off-loop and
+    # the forwarder keeps relaying for the others meanwhile.
+    forwarder = service.Forwarder(log=lambda m: print(f"[manager] {m}", flush=True))
+    services = service.Supervisor(
+        service.BillingState(f"{BASE}/manager/service_billing.json"),
+        start=wake,
+        stop=lambda m: asyncio.to_thread(suspend, m),
+        balance=wallets.balance,
+        debit=lambda m, secs: wallets.apply(m, debit_for_runtime(secs), "runtime", runtime_s=secs),
+        ledger=ledger, hold=service_hold,
+        log=lambda m: print(f"[manager] {m}", flush=True))
+
+    async def service_pass():
+        mids = [m for m in list(roster.machines) if is_service(m)]
+        for mid in mids:
+            entry = entries.get(mid)
+            try:
+                await services.tick(mid, entry, is_running(mid))
+                if is_running(mid):
+                    await forwarder.ensure(mid, entry["service"]["host_port"],
+                                           fc_backend.slot_ip(entry["slot"]), entry["service"]["port"])
+                else:
+                    await forwarder.close(mid)
+            except Exception as e:
+                print(f"[manager] {mid}: service pass failed: {e}", flush=True)
+        await forwarder.prune(set(mids))
+        for mid in [m for m in services.mem if m not in mids]:
+            services.forget(mid)
+
+    async def service_public(mid, running):
+        """The snapshot's service block: what the guest says about its
+        process, and one health GET through the forwarder."""
+        svc = entries[mid]["service"]
+        guest = health = None
+        if running:
+            try:
+                guest = await asyncio.to_thread(fc_backend.control, mid, {"req": "service_status"})
+            except Exception:
+                guest = None
+            if svc.get("health") and forwarder.listening(mid):
+                health = await service.http_health("127.0.0.1", svc["host_port"], svc["health"])
+        return service.public_status(svc, guest, health, services.vm_restarts(mid))
+
     last_snapshot = 0.0
 
     async def publish_events():
@@ -792,6 +871,16 @@ async def main():
                 "brain": machine_brain(m),
                 "desk": machine_desk(m),
             }
+        # Two more keys, for service machines only. Every key above is
+        # unchanged, and a consumer that reads only those sees an ordinary
+        # machine that is running and serves no jobs. A second loop because
+        # this one awaits, and the roster may change under an await.
+        for m in [x for x in snap["machines"] if is_service(x)]:
+            try:
+                snap["machines"][m]["service"] = await service_public(m, running_by_mid[m])
+                snap["machines"][m]["kind"] = "service"
+            except Exception as e:
+                print(f"[manager] {m}: service status failed: {e}", flush=True)
         # The host's memory is the aggregate of its machines' (counts, never
         # contents). Internally rate-limited; between refreshes it serves its
         # cache, so this stays cheap on the 60s snapshot cadence. Off-loop:
@@ -851,9 +940,13 @@ async def main():
             elif st["was_running"] and not running:
                 secs = round(time.time() - (st["run_started"] or time.time()), 1)
                 ledger("machine_hibernate", machine=mid, runtime_s=secs)
-                wallets.apply(mid, debit_for_runtime(secs), "runtime", runtime_s=secs)
+                if not is_service(mid):
+                    # A service machine's runtime is charged every minute
+                    # while it runs (service_pass), not here in one sum.
+                    wallets.apply(mid, debit_for_runtime(secs), "runtime", runtime_s=secs)
                 print(f"[manager] {mid} hibernated after {secs}s", flush=True)
             st["was_running"] = running
+        await service_pass()
         await publish_events()
         # An ask nobody answered: tell the asker, once, so it stops waiting.
         if MANAGER_PRIV is not None:
