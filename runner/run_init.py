@@ -1,0 +1,148 @@
+#!/usr/bin/python3
+"""PID 1 of a build-runner microVM.
+
+One job per machine: mount the job's disk on /work, run its command as an
+ordinary user with a time limit, send what it prints to the console (the
+host reads that), say how it ended, and reset. The reset is what ends the
+firecracker process on the host. The machine has no network and holds no
+secret; the root disk is read-only and shared.
+"""
+import ctypes
+import json
+import os
+import select
+import signal
+import subprocess
+import sys
+import time
+
+WORK_DEV = "/dev/vdb"
+WORK = "/work"
+MARK = "\x1eKAXRUN"
+LINUX_REBOOT_CMD_RESTART = 0x01234567
+MS_NOSUID, MS_NODEV = 2, 4
+libc = ctypes.CDLL(None, use_errno=True)
+libc.mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_ulong, ctypes.c_char_p]
+
+
+def mount(src, tgt, fstype, flags=0, data=""):
+    os.makedirs(tgt, exist_ok=True)
+    if libc.mount(src.encode(), tgt.encode(), fstype.encode(), flags, data.encode() or None) != 0:
+        err = ctypes.get_errno()
+        if err != 16:  # EBUSY: the kernel mounted it already
+            return os.strerror(err)
+    return None
+
+
+def out(text):
+    sys.stdout.write(text)
+    sys.stdout.flush()
+
+
+def finish(code, note=""):
+    out(f"\n{MARK}-EXIT {code} {note}\n")
+    libc.sync()
+    libc.umount2(WORK.encode(), 0)
+    libc.sync()
+    libc.reboot(LINUX_REBOOT_CMD_RESTART)
+    time.sleep(30)
+
+
+def kill_everything():
+    """Ends whatever the job left running. PID 1 is this program."""
+    for _ in range(3):
+        for name in os.listdir("/proc"):
+            if name.isdigit() and int(name) != 1:
+                try:
+                    with open(f"/proc/{name}/status") as fh:
+                        uid = next((l.split()[1] for l in fh if l.startswith("Uid:")), "0")
+                    if uid == "1000":
+                        os.kill(int(name), signal.SIGKILL)
+                except (OSError, StopIteration):
+                    pass
+        time.sleep(0.2)
+
+
+def as_builder():
+    import resource
+    resource.setrlimit(resource.RLIMIT_NPROC, (256, 256))
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    os.setgid(1000)
+    os.setgroups([])
+    os.setuid(1000)
+    os.setsid()
+
+
+def main():
+    mount("proc", "/proc", "proc")
+    mount("sysfs", "/sys", "sysfs")
+    mount("devtmpfs", "/dev", "devtmpfs")
+    mount("tmpfs", "/tmp", "tmpfs", MS_NOSUID | MS_NODEV, "size=256m,mode=1777")
+    mount("tmpfs", "/run", "tmpfs", MS_NOSUID | MS_NODEV, "size=16m")
+    problem = mount(WORK_DEV, WORK, "ext4", MS_NOSUID | MS_NODEV)
+    if problem:
+        out(f"{MARK}-BEGIN\nThe job's disk could not be opened: {problem}\n")
+        finish(125, "setup")
+    # The disk was made by the host's runner user; the job owns it here.
+    for root, dirs, files in os.walk(WORK):
+        for name in [root] + [os.path.join(root, n) for n in dirs + files]:
+            try:
+                os.lchown(name, 1000, 1000)
+            except OSError:
+                pass
+    try:
+        with open(f"{WORK}/job.json") as f:
+            job = json.load(f)
+        command, limit = str(job["command"]), max(1, min(int(job["timeout_s"]), 600))
+    except Exception as e:
+        out(f"{MARK}-BEGIN\nThe job could not be read: {e}\n")
+        finish(125, "setup")
+
+    env = {
+        "PATH": "/opt/py/bin:/usr/local/bin:/usr/bin:/bin",
+        "HOME": f"{WORK}/home", "USER": "builder", "LANG": "C.UTF-8", "TERM": "dumb",
+        "CARGO_HOME": f"{WORK}/home/.cargo", "CARGO_NET_OFFLINE": "true", "CARGO_TERM_COLOR": "never",
+        "PIP_NO_INDEX": "1", "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUNBUFFERED": "1",
+        "TMPDIR": "/tmp", "KAX_RUNNER": "1",
+        # Foundry: never fetch a compiler or anything else; use the one installed
+        "FOUNDRY_OFFLINE": "true", "FOUNDRY_SOLC": "/usr/local/bin/solc", "FOUNDRY_DISABLE_NIGHTLY_WARNING": "1",
+        "FOUNDRY_CACHE_PATH": f"{WORK}/home/.foundry-cache",
+    }
+    out(f"{MARK}-BEGIN\n")
+    started = time.time()
+    p = subprocess.Popen(["/bin/sh", "-c", command], cwd=f"{WORK}/project", env=env, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, preexec_fn=as_builder)
+    timed_out = False
+    fd = p.stdout.fileno()
+    while True:
+        left = limit - (time.time() - started)
+        if left <= 0:
+            timed_out = True
+            break
+        ready, _, _ = select.select([fd], [], [], min(left, 1.0))
+        if ready:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            # Our own marker cannot be forged from inside the job's output.
+            out(chunk.decode("utf-8", "replace").replace("\x1e", ""))
+    if timed_out:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        kill_everything()
+        finish(124, "timeout")
+    code = p.wait()
+    kill_everything()  # anything it left in the background
+    finish(code if code >= 0 else 128 - code, "done")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except BaseException as e:  # PID 1 must never just die: say so and reset
+        try:
+            out(f"\ninit failed: {e!r}\n")
+        finally:
+            finish(125, "setup")
