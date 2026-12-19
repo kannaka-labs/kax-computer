@@ -1,0 +1,92 @@
+# Config of record for the debain2 gateway (container kax-gateway, :4000, public at https://ninja-portal.com/v1).
+# Copied from debain2:/srv/kax/gateway/config.yaml on 2026-11-27. Secrets stay in gateway.env there; none are here.
+# Deploy = copy this file back and restart the container. Edit here first, then deploy.
+#
+# What the names meant on 2026-11-27 (ollama at 172.18.0.1:11434, CPU only):
+#   kannaka-brain, kannaka-brain-current, kannaka-radio -> kannaka-brain-current (same blob as kannaka-brain-7b-v2)
+#   kannaka-brain-v1 -> kannaka-brain-7b-v1 (the 14B v1 tag is gone); kannaka-brain-v2 has no route (HTTP 400)
+#   agent-brain -> Claude Sonnet 4.5 HERE, but Claude Haiku 4.5 in gateway/config.yaml (skywave). Same name, two models.
+#   kannaka-claude-haiku -> Claude Haiku 4.5; O1 prime (key prime-swarm-serve-r2) answers ask_kannaka with it.
+# Keys list models that have no route (kannaka-brain-v2, -v4, -v5, -7b-v3, -32b-v1); those calls fail.
+# App keys (fashion, dream, scrc, audionoise) alias gpt-* names to kannaka-brain-7b-v2 per key, see scripts/gw-mint.sh.
+model_list:
+  - model_name: agent-brain
+    litellm_params:
+      model: anthropic/claude-sonnet-4-5
+      api_key: os.environ/ANTHROPIC_API_KEY
+
+  # prime swarm-serve answers anonymous ask.broadcast; a budget-capped virtual key
+  # on this route is what stops a stranger spending the raw Anthropic key (km #932).
+  - model_name: kannaka-claude-haiku
+    litellm_params:
+      model: anthropic/claude-haiku-4-5
+      api_key: os.environ/ANTHROPIC_API_KEY
+
+  - model_name: kannaka-brain
+    litellm_params:
+      model: ollama_chat/kannaka-brain-current
+      api_base: http://172.18.0.1:11434
+      input_cost_per_token: 0.0000001
+      output_cost_per_token: 0.0000003
+
+  # kannaka-brain-v1 (14B) was deleted from ollama 2026-09-25. Its one caller, KAX microVM fc-04
+  # (key fc-04, daily 08:3xZ), failed silently from 09-26. Since 2026-10-01 this route serves
+  # kannaka-brain-7b-v1: the same 551-row v1 corpus on Qwen2.5-7B. Repoint fc-04 and drop this if it ever matters.
+  - model_name: kannaka-brain-v1
+    litellm_params:
+      model: ollama_chat/kannaka-brain-7b-v1
+      api_base: http://172.18.0.1:11434
+      input_cost_per_token: 0.0000001
+      output_cost_per_token: 0.0000003
+
+  - model_name: kannaka-brain-7b-v1
+    litellm_params:
+      model: ollama_chat/kannaka-brain-7b-v1
+      api_base: http://172.18.0.1:11434
+      input_cost_per_token: 0.0000001
+      output_cost_per_token: 0.0000003
+
+  - model_name: kannaka-brain-v3
+    litellm_params:
+      model: ollama_chat/kannaka-brain-v3
+      api_base: http://172.18.0.1:11434
+      input_cost_per_token: 0.0000001
+      output_cost_per_token: 0.0000003
+
+  - model_name: kannaka-brain-current
+    litellm_params:
+      model: ollama_chat/kannaka-brain-current
+      api_base: http://172.18.0.1:11434
+      input_cost_per_token: 0.0000001
+      output_cost_per_token: 0.0000003
+  - model_name: kannaka-brain-7b-read
+    litellm_params:
+      model: ollama_chat/kannaka-brain-7b-read
+      api_base: http://172.18.0.1:11434
+
+  - model_name: kannaka-brain-7b-v2
+    litellm_params:
+      model: ollama_chat/kannaka-brain-7b-v2
+      api_base: http://172.18.0.1:11434
+      input_cost_per_token: 0.0000001
+      output_cost_per_token: 0.0000003
+
+  # Radio segments (tease/news via prime kannaka ask on O1): our brain primary,
+  # haiku only as fallback (router_settings.fallbacks). 2026-09-28.
+  - model_name: kannaka-radio
+    litellm_params:
+      model: ollama_chat/kannaka-brain-current
+      api_base: http://172.18.0.1:11434
+      timeout: 240
+      input_cost_per_token: 0.0000001
+      output_cost_per_token: 0.0000003
+
+litellm_settings:
+  drop_params: true
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+
+router_settings:
+  fallbacks:
+    - kannaka-radio: ["kannaka-claude-haiku"]
