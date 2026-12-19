@@ -360,6 +360,10 @@ def main():
     os.chmod(SOCKET, 0o660)
     gid = int(os.environ.get("KAX_RUNNER_SOCKET_GID", "0"))
     if gid:
+        # the tunnel's user reaches the socket through this group; systemd
+        # makes the directory afresh, owned by root, on every start
+        os.chown(os.path.dirname(SOCKET), 0, gid)
+        os.chmod(os.path.dirname(SOCKET), 0o750)
         os.chown(SOCKET, 0, gid)
     log(f"listening on {SOCKET}: {SLOTS} slots of {VCPUS} vCPU / {MEM_MIB} MiB, no network")
     srv.serve_forever()
