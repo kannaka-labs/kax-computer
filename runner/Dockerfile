@@ -15,9 +15,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Python with the quantum toolkits the builder's starters use, in one place
 # on the read-only disk. Nothing can be installed at run time.
 RUN python3 -m venv /opt/py && /opt/py/bin/pip install --no-cache-dir --no-compile \
-      numpy pytest qiskit cirq-core pennylane stim amazon-braket-sdk qbraid \
+      numpy pytest qiskit cirq-core pennylane stim amazon-braket-sdk qbraid pyqasm \
     && find /opt/py -name "__pycache__" -prune -exec rm -rf {} + \
-    && /opt/py/bin/python -c "import qiskit, cirq, pennylane, stim, braket.circuits, qbraid; print('toolkits ok')"
+    && /opt/py/bin/python -c "import qiskit, cirq, pennylane, stim, braket.circuits, qbraid, pyqasm; print('toolkits ok')"
 
 # KHDL, checked against the published sum.
 ARG KHDL_VERSION=v0.11.0
