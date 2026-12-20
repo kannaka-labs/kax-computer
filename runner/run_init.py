@@ -18,9 +18,20 @@ import time
 
 WORK_DEV = "/dev/vdb"
 WORK = "/work"
+RATTLE_DEV = "/dev/vdc"  # only on Rattle jobs: the compiler, Bazel and the proved libraries
+RATTLE = "/opt/rattle"
+BAZEL_ROOT = f"{WORK}/.bazel"
+RATTLE_MODULE = """module(name = "project")
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "/opt/rattle/src/rattle",
+)
+"""
 MARK = "\x1eKAXRUN"
 LINUX_REBOOT_CMD_RESTART = 0x01234567
-MS_NOSUID, MS_NODEV = 2, 4
+MS_RDONLY, MS_NOSUID, MS_NODEV, MS_REMOUNT, MS_BIND = 1, 2, 4, 32, 4096
 libc = ctypes.CDLL(None, use_errno=True)
 libc.mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_ulong, ctypes.c_char_p]
 
@@ -42,6 +53,8 @@ def out(text):
 def finish(code, note=""):
     out(f"\n{MARK}-EXIT {code} {note}\n")
     libc.sync()
+    for m in (BAZEL_ROOT, RATTLE):
+        libc.umount2(m.encode(), 0)
     libc.umount2(WORK.encode(), 0)
     libc.sync()
     libc.reboot(LINUX_REBOOT_CMD_RESTART)
@@ -63,9 +76,58 @@ def kill_everything():
         time.sleep(0.2)
 
 
-def as_builder():
+def set_up_rattle():
+    """Rattle's disk, read-only, and Bazel's output over it on the job's disk.
+
+    The disk has opt/ (Rattle, Bazel, the default lockfile), seen at
+    /opt/rattle, and bazel/, an output root in which Rattle's libraries are
+    already proved. That one is seen at /work/.bazel with a writable layer
+    on the job's disk, so the job reuses every proof and copies nothing. A
+    Bazel module without a lockfile gets the disk's, so its dependencies
+    resolve with no network; a project with a BUILD.bazel but no MODULE.bazel
+    gets a module that has Rattle as @rattle."""
+    ro = "/run/rattle-ro"
+    problem = mount(RATTLE_DEV, ro, "squashfs", MS_RDONLY)
+    if problem:
+        return f"the Rattle disk could not be opened: {problem}"
+    problem = mount(f"{ro}/opt", RATTLE, "", MS_BIND)
+    if not problem:
+        problem = mount("", RATTLE, "", MS_BIND | MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV)
+    if problem:
+        return f"the Rattle folder could not be made: {problem}"
+    layer = f"{WORK}/.rattle"
+    for d in ("up", "wk", "tmp"):
+        os.makedirs(f"{layer}/{d}", exist_ok=True)
+    os.makedirs(BAZEL_ROOT, exist_ok=True)
+    for d in (layer, f"{layer}/up", f"{layer}/tmp", BAZEL_ROOT):
+        os.chown(d, 1000, 1000)
+    opts = f"lowerdir={ro}/bazel,upperdir={layer}/up,workdir={layer}/wk"
+    # metacopy: a change of mode or time copies up only the metadata, not the file
+    problem = mount("overlay", BAZEL_ROOT, "overlay", MS_NOSUID | MS_NODEV, opts + ",metacopy=on")
+    if problem:
+        problem = mount("overlay", BAZEL_ROOT, "overlay", MS_NOSUID | MS_NODEV, opts)
+    if problem:
+        return f"Bazel's folder could not be made: {problem}"
+    project = f"{WORK}/project"
+    made = []
+    if os.path.exists(f"{project}/BUILD.bazel") and not os.path.exists(f"{project}/MODULE.bazel"):
+        with open(f"{project}/MODULE.bazel", "w") as fh:
+            fh.write(RATTLE_MODULE)
+        made.append(f"{project}/MODULE.bazel")
+    for root, dirs, files in os.walk(project):
+        dirs[:] = [d for d in dirs if not d.startswith((".", "bazel-"))]
+        if "MODULE.bazel" in files and "MODULE.bazel.lock" not in files:
+            with open(f"{RATTLE}/MODULE.bazel.lock", "rb") as src, open(f"{root}/MODULE.bazel.lock", "wb") as dst:
+                dst.write(src.read())
+            made.append(f"{root}/MODULE.bazel.lock")
+    for name in made:
+        os.chown(name, 1000, 1000)
+    return None
+
+
+def as_builder(nproc=256):
     import resource
-    resource.setrlimit(resource.RLIMIT_NPROC, (256, 256))
+    resource.setrlimit(resource.RLIMIT_NPROC, (nproc, nproc))
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     os.setgid(1000)
     os.setgroups([])
@@ -98,12 +160,18 @@ def main():
         out(f"{MARK}-BEGIN\nThe job could not be read: {e}\n")
         finish(125, "setup")
 
+    rattle = os.path.exists(RATTLE_DEV)
+    if rattle:
+        problem = set_up_rattle()
+        if problem:
+            out(f"{MARK}-BEGIN\n{problem}\n")
+            finish(125, "setup")
     env = {
-        "PATH": "/opt/py/bin:/usr/local/bin:/usr/bin:/bin",
+        "PATH": ("/opt/rattle/bin:" if rattle else "") + "/opt/py/bin:/usr/local/bin:/usr/bin:/bin",
         "HOME": f"{WORK}/home", "USER": "builder", "LANG": "C.UTF-8", "TERM": "dumb",
         "CARGO_HOME": f"{WORK}/home/.cargo", "CARGO_NET_OFFLINE": "true", "CARGO_TERM_COLOR": "never",
         "PIP_NO_INDEX": "1", "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUNBUFFERED": "1",
-        "TMPDIR": "/tmp", "KAX_RUNNER": "1",
+        "TMPDIR": f"{WORK}/.rattle/tmp" if rattle else "/tmp", "KAX_RUNNER": "1",
         # Foundry: never fetch a compiler or anything else; use the one installed
         "FOUNDRY_OFFLINE": "true", "FOUNDRY_SOLC": "/usr/local/bin/solc", "FOUNDRY_DISABLE_NIGHTLY_WARNING": "1",
         "FOUNDRY_CACHE_PATH": f"{WORK}/home/.foundry-cache",
@@ -111,7 +179,8 @@ def main():
     out(f"{MARK}-BEGIN\n")
     started = time.time()
     p = subprocess.Popen(["/bin/sh", "-c", command], cwd=f"{WORK}/project", env=env, stdin=subprocess.DEVNULL,
-                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, preexec_fn=as_builder)
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         preexec_fn=(lambda: as_builder(2048)) if rattle else as_builder)
     timed_out = False
     fd = p.stdout.fileno()
     while True:

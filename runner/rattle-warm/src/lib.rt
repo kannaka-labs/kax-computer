@@ -1,0 +1,10 @@
+//! One function with a contract. Building the crate checks the proof in
+//! proofs/Lib.antt, so a build that passes means max keeps its promise.
+
+/// The larger of two numbers. It never panics and always returns.
+#[total]
+pub fn max(x: u8, y: u8) -> u8
+    ensures { result ≡ specs.larger x y }
+{
+    if x < y { y } else { x }
+}
