@@ -48,7 +48,7 @@ RUN useradd -u 1000 -m -d /work/home -s /bin/sh builder \
     && ln -s /opt/py/bin/python /usr/local/bin/python \
     && ln -s /opt/py/bin/pytest /usr/local/bin/pytest \
     && ln -s /opt/py/bin/pip /usr/local/bin/pip \
-    && mkdir -p /work /proc /sys /dev /tmp /run \
+    && mkdir -p /work /proc /sys /dev /tmp /run /opt/rattle \
     && find / -xdev -perm /6000 -type f -exec chmod a-s {} + 2>/dev/null || true
 COPY run_init.py /sbin/init
 RUN chmod 755 /sbin/init

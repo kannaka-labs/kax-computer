@@ -48,6 +48,12 @@ SLOTS = int(os.environ.get("KAX_RUNNER_SLOTS", "4"))
 VCPUS = int(os.environ.get("KAX_RUNNER_VCPUS", "2"))
 MEM_MIB = int(os.environ.get("KAX_RUNNER_MEM_MIB", "2048"))
 WORK_SIZE = os.environ.get("KAX_RUNNER_WORK_SIZE", "1G")
+# Rattle projects (a MODULE.bazel or BUILD.bazel anywhere) also get the Rattle
+# disk: the compiler, Bazel and the libraries already proved, read-only.
+RATTLE_DISK = os.environ.get("KAX_RUNNER_RATTLE_DISK", f"{BASE}/rattle.sqfs")
+RATTLE_VCPUS = int(os.environ.get("KAX_RUNNER_RATTLE_VCPUS", "4"))
+RATTLE_MEM_MIB = int(os.environ.get("KAX_RUNNER_RATTLE_MEM_MIB", "4096"))
+RATTLE_WORK_SIZE = os.environ.get("KAX_RUNNER_RATTLE_WORK_SIZE", "4G")
 MAX_TIMEOUT_S = int(os.environ.get("KAX_RUNNER_MAX_TIMEOUT_S", "300"))
 MAX_OUTPUT = int(os.environ.get("KAX_RUNNER_MAX_OUTPUT", str(256 * 1024)))
 MAX_BODY = 8 * 1024 * 1024
@@ -124,12 +130,13 @@ def check_job(job):
             raise Refused(400, "bad_file", f"{path}: content must be text")
         data = base64.b64decode(content, validate=True) if f.get("encoding") == "base64" else content.encode()
         out.append(("/".join(parts), data))
-    return {"command": command, "timeout_s": timeout_s, "files": out}
+    rattle = any(p.rsplit("/", 1)[-1] in ("MODULE.bazel", "BUILD.bazel") for p, _ in out) and os.path.exists(RATTLE_DISK)
+    return {"command": command, "timeout_s": timeout_s, "files": out, "rattle": rattle}
 
 
 # ---- the machine ----------------------------------------------------------
 
-def make_work_disk(job, disk_path):
+def make_work_disk(job, disk_path, size):
     stage = tempfile.mkdtemp(prefix="stage-", dir=BASE)
     try:
         project = os.path.join(stage, "project")
@@ -146,7 +153,7 @@ def make_work_disk(job, disk_path):
         with open(os.path.join(stage, "job.json"), "w") as fh:
             json.dump({"command": job["command"], "timeout_s": job["timeout_s"]}, fh)
         with open(disk_path, "wb") as fh:
-            fh.truncate(parse_size(WORK_SIZE))
+            fh.truncate(size)
         subprocess.run([MKFS, "-q", "-F", "-L", "kaxwork", "-d", stage, disk_path], check=True,
                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=60)
     finally:
@@ -158,17 +165,21 @@ def parse_size(s):
     return int(s[:-1]) * units[s[-1]] if s[-1] in units else int(s)
 
 
-def machine_config():
+def machine_config(rattle=False):
+    drives = [
+        {"drive_id": "root", "path_on_host": "/rootfs.ext4", "is_root_device": True, "is_read_only": True},
+        {"drive_id": "work", "path_on_host": "/work.ext4", "is_root_device": False, "is_read_only": False},
+    ]
+    if rattle:  # the guest sees it as /dev/vdc
+        drives.append({"drive_id": "rattle", "path_on_host": "/rattle.sqfs", "is_root_device": False, "is_read_only": True})
     return {
         "boot-source": {
             "kernel_image_path": "/vmlinux",
             "boot_args": "console=ttyS0 reboot=k panic=1 pci=off quiet loglevel=0 random.trust_cpu=on init=/sbin/init",
         },
-        "drives": [
-            {"drive_id": "root", "path_on_host": "/rootfs.ext4", "is_root_device": True, "is_read_only": True},
-            {"drive_id": "work", "path_on_host": "/work.ext4", "is_root_device": False, "is_read_only": False},
-        ],
-        "machine-config": {"vcpu_count": VCPUS, "mem_size_mib": MEM_MIB, "smt": False},
+        "drives": drives,
+        "machine-config": {"vcpu_count": RATTLE_VCPUS if rattle else VCPUS,
+                           "mem_size_mib": RATTLE_MEM_MIB if rattle else MEM_MIB, "smt": False},
         # No network device: the job cannot reach anything.
     }
 
@@ -194,19 +205,25 @@ def run_job(job):
     started = time.time()
     proc = None
     try:
-        make_work_disk(job, os.path.join(chroot, "work.ext4"))
+        rattle = job.get("rattle", False)
+        mem_mib = RATTLE_MEM_MIB if rattle else MEM_MIB
+        vcpus = RATTLE_VCPUS if rattle else VCPUS
+        work_size = parse_size(RATTLE_WORK_SIZE if rattle else WORK_SIZE)
+        make_work_disk(job, os.path.join(chroot, "work.ext4"), work_size)
         os.link(KERNEL, os.path.join(chroot, "vmlinux")) if same_fs(KERNEL, chroot) else shutil.copy(KERNEL, os.path.join(chroot, "vmlinux"))
         os.link(ROOTFS, os.path.join(chroot, "rootfs.ext4"))
+        if rattle:
+            os.link(RATTLE_DISK, os.path.join(chroot, "rattle.sqfs"))
         with open(os.path.join(chroot, "config.json"), "w") as fh:
-            json.dump(machine_config(), fh)
+            json.dump(machine_config(rattle), fh)
         for n in ("work.ext4", "config.json"):
             os.chown(os.path.join(chroot, n), JAIL_UID, JAIL_GID)
         cmd = [JAILER, "--id", jid, "--exec-file", FIRECRACKER, "--uid", str(JAIL_UID), "--gid", str(JAIL_GID),
                "--chroot-base-dir", jail_base, "--new-pid-ns", "--cgroup-version", "2",
-               "--cgroup", f"cpu.max={VCPUS * 100000} 100000",
-               "--cgroup", f"memory.max={(MEM_MIB + 256) * 1024 * 1024}",
+               "--cgroup", f"cpu.max={vcpus * 100000} 100000",
+               "--cgroup", f"memory.max={(mem_mib + 256) * 1024 * 1024}",
                "--cgroup", "pids.max=64",
-               "--resource-limit", "fsize=1100000000", "--resource-limit", "no-file=256",
+               "--resource-limit", f"fsize={work_size + (100 << 20)}", "--resource-limit", "no-file=256",
                "--", "--config-file", "/config.json", "--no-api", "--level", "Error"]
         # The jailer forks into a new PID namespace and its first process
         # exits at once; the machine has ended when its console (our pipe)
