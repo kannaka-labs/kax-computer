@@ -4,18 +4,29 @@
 # The disk holds two folders:
 #   opt/    what the guest sees at /opt/rattle: Rattle's source with its
 #           compiler, Bazel, a bazel wrapper and the default lockfile
-#   bazel/  a Bazel output root in which Rattle's core library is already
-#           proved, for a workspace at /work/project. The guest lays a
+#   bazel/  a Bazel output root in which Rattle's core and std libraries
+#           are already proved, for a workspace at /work/project. The guest lays a
 #           writable layer over it at /work/.bazel, so a job reuses every
 #           proof and copies nothing.
 #
 # The proving happens in a chroot of the runner's own root disk, at the paths
 # and with the environment a job has, so the cached actions match.
 # Run as root, with BAZEL_BIN (bazel 9.3.1) and RATTLE_SRC set.
-# Phases: stage | build | pack | clean. The build needs about 15 GiB of
-# memory and 6 GB of disk, and takes about 6 minutes on 12 cores.
+# Phases: [mount] | stage | build | pack | [umount] | clean. The build needs
+# about 15 GiB of memory and takes about 11 minutes on 12 cores; its files
+# take about 10 GB and the disk about 2.7 GB.
+#
+# With STORE set (an sshfs target such as user@storage-host:/path), the
+# mount phase keeps all of the build's files in an ext4 image on that host,
+# loop-mounted here, and pack writes the disk there too; only the proving's
+# memory and CPU are used on this machine. Copy the disk to
+# /srv/kax/runner/rattle.sqfs afterwards: the runner wants it on its own
+# filesystem.
 set -euo pipefail
 S=/srv/kax/runner/rattle-stage
+STORE_DIR=/mnt/kax-store
+OUT=${OUT:-/srv/kax/runner/rattle.sqfs.new}
+if [ -n "${STORE:-}" ]; then OUT=${OUT_STORE:-$STORE_DIR/rattle.sqfs.new}; fi
 OPT=$S/disk/opt
 SRC=${RATTLE_SRC:?set RATTLE_SRC to the folder holding rattle/, antt/ and x86-model/}
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -49,10 +60,25 @@ in_chroot() {
 }
 
 case "${1:-}" in
+mount)
+  : "${STORE:?set STORE to user@host:/path}"
+  mkdir -p $STORE_DIR $S
+  mountpoint -q $STORE_DIR || sshfs "$STORE" $STORE_DIR \
+    -o reconnect,ServerAliveInterval=15,ServerAliveCountMax=8${SSHFS_OPTS:+,$SSHFS_OPTS}
+  [ -e $STORE_DIR/rattle-stage.img ] || { truncate -s 80G $STORE_DIR/rattle-stage.img; mkfs.ext4 -q -F -m 0 $STORE_DIR/rattle-stage.img; }
+  mountpoint -q $S || mount -o loop $STORE_DIR/rattle-stage.img $S
+  df -h $S | tail -1
+  ;;
+umount)
+  umount_chroot
+  if mountpoint -q $S; then umount $S; fi
+  if mountpoint -q $STORE_DIR; then umount $STORE_DIR; fi
+  ;;
 stage)
   [ -x "${BAZEL_BIN:-}" ] || { echo "set BAZEL_BIN to bazel 9.3.1"; exit 2; }
   "$BAZEL_BIN" --version | grep -qx 'bazel 9.3.1'
-  rm -rf $S; mkdir -p $OPT/src $OPT/bin $OPT/libexec $S/work/project $S/work/home $S/work/.rattle/tmp
+  rm -rf $S/disk $S/work $S/up $S/wk $S/ro $CH
+  mkdir -p $OPT/src $OPT/bin $OPT/libexec $S/work/project/prog/src $S/work/home $S/work/.rattle/tmp
   tar -C $SRC --exclude=.git --exclude='rattle/build/cargo' --exclude='rattle/bazel-*' --exclude='antt/target' \
       --exclude='rattle/bootstrap-resume.sh' -cf - rattle antt x86-model LICENSE NOTICE | tar -C $OPT/src -xf -
   install -m 755 "$BAZEL_BIN" $OPT/libexec/bazel
@@ -73,8 +99,18 @@ build --spawn_strategy=local
 build --incompatible_strict_action_env
 build --curses=no --color=no --show_progress_rate_limit=15
 EOF
-  # the Rattle starter crate: building it proves Rattle's core library
+  # the Rattle starter crate, which proves Rattle's core library, and below it
+  # Rattle's word_frequency program, which proves std
   cp -r $HERE/rattle-warm/. $S/work/project/
+  cp $SRC/rattle/tests/first_programs/word_frequency/src/main.rt $S/work/project/prog/src/
+  cat > $S/work/project/prog/BUILD.bazel <<'EOF'
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "word_frequency",
+    deps = ["@rattle//library/std"],
+)
+EOF
   cat > $S/work/project/MODULE.bazel <<'EOF'
 module(name = "project")
 
@@ -90,7 +126,7 @@ EOF
 build)
   mount_chroot
   trap umount_chroot EXIT
-  in_chroot /work/project "bazel build //:larger && echo PREWARM-OK"
+  in_chroot /work/project "bazel build //... && echo PREWARM-OK"
   ;;
 pack)
   umount_chroot
@@ -99,13 +135,14 @@ pack)
   # the job's own server logs and command profiles are not part of the disk
   find $S/disk/bazel -maxdepth 2 \( -name 'java.log*' -o -name 'command*.profile.gz' \) -delete
   chown -R 1000:1000 $S/disk
-  rm -f /srv/kax/runner/rattle.sqfs.new
-  mksquashfs $S/disk /srv/kax/runner/rattle.sqfs.new -comp "${COMP:-gzip}" -noappend -quiet
-  ls -l /srv/kax/runner/rattle.sqfs.new
+  du -sh $S/disk/bazel
+  rm -f "$OUT"
+  mksquashfs $S/disk "$OUT" -comp "${COMP:-gzip}" -noappend -quiet
+  ls -l "$OUT"
   ;;
 clean)
   umount_chroot
-  rm -rf $S
+  if mountpoint -q $S; then rm -rf $S/disk $S/work $S/up $S/wk; else rm -rf $S; fi
   ;;
-*) echo "usage: $0 stage|build|pack|clean"; exit 2 ;;
+*) echo "usage: $0 mount|stage|build|pack|umount|clean"; exit 2 ;;
 esac
