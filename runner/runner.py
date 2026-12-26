@@ -54,6 +54,20 @@ RATTLE_DISK = os.environ.get("KAX_RUNNER_RATTLE_DISK", f"{BASE}/rattle.sqfs")
 RATTLE_VCPUS = int(os.environ.get("KAX_RUNNER_RATTLE_VCPUS", "4"))
 RATTLE_MEM_MIB = int(os.environ.get("KAX_RUNNER_RATTLE_MEM_MIB", "4096"))
 RATTLE_WORK_SIZE = os.environ.get("KAX_RUNNER_RATTLE_WORK_SIZE", "4G")
+# Film projects (a .blood file at the top in Bloodshot's namespace) start from
+# a disk of their own, with Bloodshot, Blood and a software Vulkan driver. What
+# they leave in out/ comes back with the answer. One film at a time: each needs
+# four cores and about 1 GB of the host's disk while it runs.
+FILM_DISK = os.environ.get("KAX_RUNNER_FILM_DISK", f"{BASE}/bloodshot.sqfs")
+FILM_VCPUS = int(os.environ.get("KAX_RUNNER_FILM_VCPUS", "4"))
+FILM_MEM_MIB = int(os.environ.get("KAX_RUNNER_FILM_MEM_MIB", "6144"))
+FILM_WORK_SIZE = os.environ.get("KAX_RUNNER_FILM_WORK_SIZE", "5G")
+FILM_SLOTS = int(os.environ.get("KAX_RUNNER_FILM_SLOTS", "1"))
+FILM_MIN_FREE = os.environ.get("KAX_RUNNER_FILM_MIN_FREE", "3G")
+MAX_RESULT_FILES = 12
+MAX_RESULT_BYTES = 6 * 1024 * 1024
+# What a film may hand back. Anything else in out/ stays in the machine.
+RESULT_TYPES = {".mp4": "video/mp4", ".png": "image/png", ".jpg": "image/jpeg", ".wav": "audio/wav"}
 MAX_TIMEOUT_S = int(os.environ.get("KAX_RUNNER_MAX_TIMEOUT_S", "300"))
 MAX_OUTPUT = int(os.environ.get("KAX_RUNNER_MAX_OUTPUT", str(256 * 1024)))
 MAX_BODY = 8 * 1024 * 1024
@@ -62,6 +76,7 @@ CLOCK_SKEW_S = 120
 MARK = "\x1eKAXRUN"
 
 slots = threading.BoundedSemaphore(SLOTS)
+film_slots = threading.BoundedSemaphore(FILM_SLOTS)
 seen_sigs = {}  # signature -> time, so one signed request runs once
 seen_lock = threading.Lock()
 
@@ -101,6 +116,13 @@ def check_signature(key, ts_header, sig_header, body, now=None):
 SAFE_PART = re.compile(r"^[A-Za-z0-9._@+-][A-Za-z0-9._@+ -]*$")
 
 
+FILM_NAMESPACE = re.compile(rb"^[ \t]*namespace[ \t]+bloodshot\.", re.M)
+
+
+def is_film(files):
+    return any("/" not in p and p.endswith(".blood") and FILM_NAMESPACE.search(d) for p, d in files)
+
+
 def check_job(job):
     if not isinstance(job, dict):
         raise Refused(400, "bad_job", "the job must be an object")
@@ -131,7 +153,8 @@ def check_job(job):
         data = base64.b64decode(content, validate=True) if f.get("encoding") == "base64" else content.encode()
         out.append(("/".join(parts), data))
     rattle = any(p.rsplit("/", 1)[-1] in ("MODULE.bazel", "BUILD.bazel") for p, _ in out) and os.path.exists(RATTLE_DISK)
-    return {"command": command, "timeout_s": timeout_s, "files": out, "rattle": rattle}
+    film = not rattle and is_film(out) and os.path.exists(FILM_DISK)
+    return {"command": command, "timeout_s": timeout_s, "files": out, "rattle": rattle, "film": film}
 
 
 # ---- the machine ----------------------------------------------------------
@@ -165,7 +188,17 @@ def parse_size(s):
     return int(s[:-1]) * units[s[-1]] if s[-1] in units else int(s)
 
 
-def machine_config(rattle=False):
+def machine_size(rattle=False, film=False):
+    """The machine's cores, memory in MiB and work disk in bytes."""
+    if rattle:
+        return RATTLE_VCPUS, RATTLE_MEM_MIB, parse_size(RATTLE_WORK_SIZE)
+    if film:
+        return FILM_VCPUS, FILM_MEM_MIB, parse_size(FILM_WORK_SIZE)
+    return VCPUS, MEM_MIB, parse_size(WORK_SIZE)
+
+
+def machine_config(rattle=False, film=False):
+    vcpus, mem_mib, _ = machine_size(rattle, film)
     drives = [
         {"drive_id": "root", "path_on_host": "/rootfs.ext4", "is_root_device": True, "is_read_only": True},
         {"drive_id": "work", "path_on_host": "/work.ext4", "is_root_device": False, "is_read_only": False},
@@ -178,8 +211,7 @@ def machine_config(rattle=False):
             "boot_args": "console=ttyS0 reboot=k panic=1 pci=off quiet loglevel=0 random.trust_cpu=on init=/sbin/init",
         },
         "drives": drives,
-        "machine-config": {"vcpu_count": RATTLE_VCPUS if rattle else VCPUS,
-                           "mem_size_mib": RATTLE_MEM_MIB if rattle else MEM_MIB, "smt": False},
+        "machine-config": {"vcpu_count": vcpus, "mem_size_mib": mem_mib, "smt": False},
         # No network device: the job cannot reach anything.
     }
 
@@ -197,6 +229,31 @@ def read_console(text):
     return out, int(m.group(1)), m.group(2)
 
 
+def read_results(text):
+    """The files a film left, printed by the guest after the job's exit.
+
+    The job cannot print the mark, so nothing before the exit counts. Names,
+    kinds and sizes are checked again here: the guest is not trusted."""
+    end = re.search(re.escape(MARK) + r"-EXIT -?\d+ \w+\n", text)
+    if not end:
+        return []
+    found, left = [], MAX_RESULT_BYTES
+    block = re.escape(MARK) + r"-FILE ([A-Za-z0-9][A-Za-z0-9._-]{0,99}) (\d{1,8})\n([A-Za-z0-9+/=]*)\n" + re.escape(MARK) + r"-FILEEND"
+    for m in re.finditer(block, text[end.end():]):
+        name, size = m.group(1), int(m.group(2))
+        kind = RESULT_TYPES.get(os.path.splitext(name)[1].lower())
+        if not kind or not size or size > left or len(found) >= MAX_RESULT_FILES or any(f["name"] == name for f in found):
+            continue
+        try:
+            if len(base64.b64decode(m.group(3), validate=True)) != size:
+                continue
+        except ValueError:
+            continue
+        left -= size
+        found.append({"name": name, "type": kind, "size": size, "content": m.group(3)})
+    return found
+
+
 def run_job(job):
     jid = uuid.uuid4().hex[:16]
     jail_base = os.path.join(BASE, "jail")
@@ -206,16 +263,17 @@ def run_job(job):
     proc = None
     try:
         rattle = job.get("rattle", False)
-        mem_mib = RATTLE_MEM_MIB if rattle else MEM_MIB
-        vcpus = RATTLE_VCPUS if rattle else VCPUS
-        work_size = parse_size(RATTLE_WORK_SIZE if rattle else WORK_SIZE)
+        film = job.get("film", False)
+        vcpus, mem_mib, work_size = machine_size(rattle, film)
+        # A film's files come after its output, as base64.
+        console_max = MAX_OUTPUT + 4096 + (MAX_RESULT_BYTES * 3 // 2 if film else 0)
         make_work_disk(job, os.path.join(chroot, "work.ext4"), work_size)
         os.link(KERNEL, os.path.join(chroot, "vmlinux")) if same_fs(KERNEL, chroot) else shutil.copy(KERNEL, os.path.join(chroot, "vmlinux"))
-        os.link(ROOTFS, os.path.join(chroot, "rootfs.ext4"))
+        os.link(FILM_DISK if film else ROOTFS, os.path.join(chroot, "rootfs.ext4"))
         if rattle:
             os.link(RATTLE_DISK, os.path.join(chroot, "rattle.sqfs"))
         with open(os.path.join(chroot, "config.json"), "w") as fh:
-            json.dump(machine_config(rattle), fh)
+            json.dump(machine_config(rattle, film), fh)
         for n in ("work.ext4", "config.json"):
             os.chown(os.path.join(chroot, n), JAIL_UID, JAIL_GID)
         cmd = [JAILER, "--id", jid, "--exec-file", FIRECRACKER, "--uid", str(JAIL_UID), "--gid", str(JAIL_GID),
@@ -236,7 +294,7 @@ def run_job(job):
         def pump():
             nonlocal cut
             for chunk in iter(lambda: proc.stdout.read1(65536), b""):
-                if len(buf) < MAX_OUTPUT + 4096:
+                if len(buf) < console_max:
                     buf.extend(chunk)
                 else:
                     cut = True
@@ -259,8 +317,11 @@ def run_job(job):
             code = 124 if code is None else code
         if len(output) > MAX_OUTPUT or cut:
             output = output[:MAX_OUTPUT] + "\n[output cut: too long]"
-        return {"job_id": jid, "exit_code": code, "ended": ended, "output": output,
-                "duration_ms": int((time.time() - started) * 1000)}
+        result = {"job_id": jid, "exit_code": code, "ended": ended, "output": output,
+                  "duration_ms": int((time.time() - started) * 1000)}
+        if film:
+            result["files"] = read_results(text)
+        return result
     finally:
         if proc and proc.poll() is None:
             proc.kill()
@@ -337,7 +398,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.reply(400, {"error": "bad_json", "message": "the request is not valid JSON"})
         if not slots.acquire(blocking=False):
             return self.reply(429, {"error": "busy", "message": "Every runner is busy. Try again in a minute."})
+        film = False
         try:
+            if job["film"]:
+                film = film_slots.acquire(blocking=False)
+                if not film:
+                    raise Refused(429, "busy", "Another film is being made. Try again in a few minutes.")
+                if shutil.disk_usage(BASE).free < parse_size(FILM_MIN_FREE):
+                    raise Refused(429, "busy", "The build machines are short of disk for a film. Try again in a few minutes.")
             result = run_job(job)
             log(f"job {result['job_id']}: {result['ended']} exit={result['exit_code']} {result['duration_ms']}ms files={len(job['files'])}")
             self.reply(200, result)
@@ -347,6 +415,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             log(f"job failed to start: {e!r}")
             self.reply(500, {"error": "runner_error", "message": "The runner could not start the job."})
         finally:
+            if film:
+                film_slots.release()
             slots.release()
 
 
