@@ -7,11 +7,13 @@ host reads that), say how it ended, and reset. The reset is what ends the
 firecracker process on the host. The machine has no network and holds no
 secret; the root disk is read-only and shared.
 """
+import base64
 import ctypes
 import json
 import os
 import select
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -53,7 +55,9 @@ def out(text):
 def finish(code, note=""):
     out(f"\n{MARK}-EXIT {code} {note}\n")
     libc.sync()
-    for m in (BAZEL_ROOT, RATTLE):
+    if note in ("done", "timeout") and os.path.isdir(STUDIO):
+        send_files()
+    for m in (BAZEL_ROOT, RATTLE, STUDIO):
         libc.umount2(m.encode(), 0)
     libc.umount2(WORK.encode(), 0)
     libc.sync()
@@ -125,6 +129,46 @@ def set_up_rattle():
     return None
 
 
+STUDIO = "/opt/bloodshot"  # only on the film disk
+OUT_MAX = 6 * 1024 * 1024
+
+
+def set_up_studio():
+    """Bloodshot's folder, writable: a layer on the job's own disk over the shared read-only copy."""
+    layer = f"{WORK}/.studio"
+    for d in ("up", "wk", "tmp", "cache"):
+        os.makedirs(f"{layer}/{d}", exist_ok=True)
+    for d in (layer, f"{layer}/up", f"{layer}/tmp", f"{layer}/cache"):
+        os.chown(d, 1000, 1000)
+    os.chmod(f"{layer}/cache", 0o700)
+    problem = mount("overlay", STUDIO, "overlay", MS_NOSUID | MS_NODEV,
+                    f"lowerdir={STUDIO},upperdir={layer}/up,workdir={layer}/wk")
+    return problem
+
+
+def send_files():
+    """The finished files in out/, printed after the job is over. Links are not followed."""
+    folder, left = f"{WORK}/project/out", OUT_MAX
+    try:
+        dfd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return
+    for name in sorted(os.listdir(dfd))[:12]:
+        if not all(c.isascii() and (c.isalnum() or c in "._-") for c in name):
+            continue
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+        except OSError:
+            continue
+        with os.fdopen(fd, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size > left:
+                continue
+            data = fh.read(left)
+            left -= len(data)
+        out(f"\n{MARK}-FILE {name} {len(data)}\n{base64.b64encode(data).decode()}\n{MARK}-FILEEND\n")
+
+
 def as_builder(nproc=256):
     import resource
     resource.setrlimit(resource.RLIMIT_NPROC, (nproc, nproc))
@@ -160,7 +204,13 @@ def main():
         out(f"{MARK}-BEGIN\nThe job could not be read: {e}\n")
         finish(125, "setup")
 
-    rattle = os.path.exists(RATTLE_DEV)
+    film = os.path.isdir(STUDIO)
+    if film:
+        problem = set_up_studio()
+        if problem:
+            out(f"{MARK}-BEGIN\nBloodshot's folder could not be made: {problem}\n")
+            finish(125, "setup")
+    rattle = not film and os.path.exists(RATTLE_DEV)
     if rattle:
         problem = set_up_rattle()
         if problem:
@@ -176,11 +226,15 @@ def main():
         "FOUNDRY_OFFLINE": "true", "FOUNDRY_SOLC": "/usr/local/bin/solc", "FOUNDRY_DISABLE_NIGHTLY_WARNING": "1",
         "FOUNDRY_CACHE_PATH": f"{WORK}/home/.foundry-cache",
     }
+    if film:
+        own = f"{WORK}/.studio"
+        env.update({"TMPDIR": f"{own}/tmp", "XDG_CACHE_HOME": f"{own}/tmp", "XDG_RUNTIME_DIR": f"{own}/tmp",
+                    "BLOOD_CACHE_DIR": f"{own}/cache", "WGPU_HOME": "/opt/wgpu-29"})
     out(f"{MARK}-BEGIN\n")
     started = time.time()
     p = subprocess.Popen(["/bin/sh", "-c", command], cwd=f"{WORK}/project", env=env, stdin=subprocess.DEVNULL,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                         preexec_fn=(lambda: as_builder(2048)) if rattle else as_builder)
+                         preexec_fn=(lambda: as_builder(2048)) if rattle or film else as_builder)
     timed_out = False
     fd = p.stdout.fileno()
     while True:
